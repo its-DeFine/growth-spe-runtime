@@ -4,13 +4,32 @@ The Growth SPE uses evidence to decide which ideas for growing Livepeer demand d
 
 ## From evidence to a plan
 
-| Stage | What it produces |
-| --- | --- |
-| Knowledge | A dated edition of the fact book. It shows what changed, where the evidence came from and which questions remain open. |
-| Opportunity | A set of ideas checked against the reviewed facts, growth goals, incentive rules and earlier outcomes. An idea that needs more evidence can go back to Knowledge with a specific question. |
-| Plan | A private proposal for the owner. It names the next action, who would own it, how to measure it and when to stop. |
+One cycle has three human decisions. The owner chooses which claims to accept, which opportunities to pursue, and whether to keep the resulting plan.
 
-Temporal records each stage's progress so the worker can pause for a signed human decision and resume. An operator starts each stage with a fixed set of inputs. Stages that share a cycle ID can appear in one private HTML or Markdown report. Publication and spending require separate decisions outside the runtime.
+1. **Collect the sources.** The collector saves records with their source links and retrieval times. A forum post proposing a pilot documents that someone suggested it. A claim that the pilot ran needs a source showing what happened.
+
+2. **Draft claims (Knowledge).** On a reporting day, four analysts work in parallel.
+
+   - **Livepeer** tracks changes on the network.
+   - **Technology** checks relevant tools and software.
+   - **Markets** looks for changes in the market and among competitors.
+   - **The SPE** checks the project's own goals, resources and limits.
+
+   The runtime brings their findings into one dated draft. A reviewer checks the support for its claims and flags gaps. The owner can see what changed and where the information came from.
+
+3. **Choose which claims count as evidence.** The owner reviews each proposed change and can keep all, some or none. They can add feedback to any claim. The review form asks for a reason for each claim they leave out. One signature records the exact selection. Only accepted changes enter the fact book used in the next stage.
+
+4. **Find and select opportunities.** Three agents examine the approved facts in parallel.
+
+   - The **buyer scout** looks for evidence of an unmet buyer need.
+   - The **capability scout** looks for work the ecosystem has the tools or resources to do.
+   - The **market scout** looks for an approach that has worked elsewhere and could apply here.
+
+   An editor draws up a shortlist. A challenger tests the case for each idea. A gap can go back to Knowledge as a specific research question. The owner signs the selection of opportunities to take into planning.
+
+5. **Review the plan.** For an opportunity with enough support, the plan writer proposes an action, who would own it, what it would cost, how to measure the result and when to stop. The owner reviews the complete plan and decides whether to keep it in the private queue. Execution, spending and publication require separate decisions.
+
+Temporal saves progress at each stage so a run can pause for review and resume after a signed decision. Stages that share a cycle ID can appear in one private HTML or Markdown report.
 
 ## Start here
 
