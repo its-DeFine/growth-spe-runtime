@@ -1,0 +1,78 @@
+# How the SPE runtime works
+
+Suppose two customers come back to a Livepeer app. Would they have come back if they had to pay? The answer matters to anyone deciding whether to build the next feature or offer an incentive. The Growth SPE runtime keeps the evidence for questions like this and turns a supported idea into a plan the owner can review.
+
+## The fact book
+
+The **fact book**, also called the **world model**, is the runtime's dated record of what it knows. It covers three subjects. The wider world includes technology and markets. Livepeer includes network capabilities and demand. The SPE itself includes its tools, budget, goals and limits.
+
+Each entry answers a named question and records a value, date and status. A fact from a source points back to the exact input. A fact supplied by an operator points to their signed statement. A derived fact names the facts it used. A missing balance stays unknown. A correction names the fact it replaces and keeps the old entry marked as retracted.
+
+An **edition** is one version of the book. Each new edition records its parent, which facts changed and why. Only a signed human approval makes a draft eligible to serve as the next round's starting point. [Fact and statement fields](../src/spe_runtime/v2/operator_intake.py) · [Edition and change records](../src/spe_runtime/v2/knowledge_edition.py)
+
+## One daily cycle
+
+Temporal is the software that remembers where a run stopped, including whose decision it needs. A worker is the process that does the work. The native worker starts one stage at a time. The timing policy calls for Knowledge every 24 hours and Opportunity every 72 hours. Plan follows a completed Opportunity stage when the plan inputs have changed. The policy defaults to off. Starting the worker does not install a timer. [Timing policy](../src/spe_runtime/v2/cadence_runner.py) · [Native worker guide](TEMPORAL-NEXT.md)
+
+```mermaid
+flowchart TD
+    Sources["Dated source records"] --> K["Knowledge"]
+    Inbox["Signed operator statements"] --> K
+    K --> E["Draft fact book"]
+    E --> H["Human reviews this edition"]
+    H -->|Approved| B["Reviewed fact book"]
+    B -->|When due| O["Opportunity checks candidate ideas"]
+    O -.->|Missing fact| K
+    O -->|Reviewed opportunity and changed inputs| P["Plan drafts a proposal"]
+    P -->|Signed approval| Q["Private plan for the owner"]
+```
+
+1. **Start with a known edition.** The operator supplies the last approved edition, permitted source records and a snapshot of the operator inbox. For example, a release note can support a fact about a new feature. A signed inbox statement can supply a fact, correct a previous statement or set a goal. The worker checks the signer and the statement before accepting it. It uses digital fingerprints to identify the exact inputs.
+2. **Work out what changed.** On a reporting day, four desks cover Livepeer, technology, markets and the SPE. Knowledge brings their findings together, records missing evidence and prepares a draft edition. A quiet day can end without a new edition. Partial coverage stays visible.
+3. **Review the evidence.** An automated reviewer flags issues. A human can approve the exact draft, reject it or request a change. For example, if a chain balance conflicts with an operator's statement, the book can mark the balance as disputed and ask for an explanation.
+4. **Test the case for an idea when Opportunity is due.** The operator starts this stage with a reviewed edition, growth goals, dated incentive rules and earlier outcomes. Opportunity compares ways to help operators, tools or applications, including the option of no incentive. A missing fact can produce a question for Knowledge. Other ideas can still be assessed.
+5. **Read the proposed action.** For a reviewed opportunity with enough support, Plan can propose an owner, cost, action, measure, due date and stop rule. Its own signed review governs whether it enters the owner's private queue. The operator can use the same cycle ID across stages to collect their results in one report.
+
+## What a reader can see
+
+In a private run, open `report.html` or `report.md` in the report directory printed by `spe-temporal start` when a cycle ID is supplied. Start with **What changed**. Look for the previous and new values and follow the dated source link when one is available. **Open gaps** lists unresolved questions. **Owner’s decision** shows whether a stage is waiting for a signed answer. [Report implementation](../src/spe_runtime/v2/run_report.py)
+
+The Apache 2.0 license covers the runtime source. The repository also includes invented inputs that anyone with a copy can try. Real source exports, inbox statements, run histories and reports stay private. The runtime treats source access and publication as separate permissions. A public edition needs a separate editorial decision and publication step. [License](../LICENSE) · Source handling
+
+## Run the offline demo
+
+This example follows one question from Knowledge into an Opportunity decision. It uses invented data and a simulated reviewer. You only need Python 3.12 or 3.13 and a shell. From the repository root, run the block below. Use `python3.13` in place of `python3.12` if needed. Each run creates a fresh local directory.
+
+```sh
+(
+  set -e
+  mkdir -p .runtime
+  demo_dir=$(mktemp -d .runtime/captions.XXXXXX)
+  for phase in prepare resolve repeat; do
+    PYTHONPATH=src python3.12 -m spe_runtime.workload_replay \
+      --db "$demo_dir/demo.db" --fixture examples/workload-contract.json \
+      --phase "$phase" --output "$demo_dir/$phase.json"
+  done
+  echo "$demo_dir"
+)
+```
+
+Open `resolve.json` in the printed directory. Under `result.captions.result`, the corrected ledger says both repeat captioning jobs used credits. The decision is `park_expansion`. The `revisit_trigger` tells you what would change it. Under `result.funding.result`, the decision is `park_unknown` because nobody supplied a verified balance. In `repeat.json`, both results have `executed: false`. Replaying the same review returned the saved decisions. [Sample input](../examples/workload-contract.json) · [How the replay works](WORKLOAD-CONTRACT.md)
+
+### Run the Temporal demo locally
+
+For a synthetic report you can open in a browser, the Temporal demo runs reporting, opportunities and incentives with simulated approvals. It requires Python 3.12 or 3.13, `uv` and the Temporal CLI (the repository used CLI 1.5.1). Install the locked Python dependencies once with `uv sync --frozen`. [Demo source](../src/spe_runtime/demo.py)
+
+In one terminal, start your own local development server.
+
+```sh
+temporal server start-dev --ip 127.0.0.1 --port 7233
+```
+
+In another terminal, run the demo from the repository root.
+
+```sh
+SPE_TEMPORAL_ADDRESS=127.0.0.1:7233 uv run --offline --frozen python -m spe_runtime.demo --output .runtime/demo
+```
+
+Open `.runtime/demo/reporting-private-draft.html`. The three stage outputs and `acceptance.json` sit beside it. The acceptance file labels the simulated review and records the number of publications, financial actions and model tokens. Stop your development server with Ctrl-C in its terminal.

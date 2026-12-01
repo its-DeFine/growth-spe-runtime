@@ -1,0 +1,1 @@
+{"schema_version":1,"records":[{"source_id":"synthetic-export","record_id":"fixture-1","cursor":1,"observed_at":"2026-11-15T20:00:00Z","url":"https://example.org/synthetic-spe-source","text":"SYNTHETIC FIXTURE: a transcription workload needs a measured latency experiment. Contact fake@example.test.","deleted":false}]}

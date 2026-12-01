@@ -1,0 +1,554 @@
+"""Package entry point for admitted SPE inputs on an authenticated Temporal namespace."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import sqlite3
+import stat
+import sys
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Annotated, Literal
+
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from pydantic import Field, TypeAdapter
+from temporalio import activity
+from temporalio.contrib.opentelemetry import OpenTelemetryPlugin, create_tracer_provider
+from temporalio.exceptions import ApplicationError
+
+from ..contracts import digest
+from .contracts import ID, Batch, Bundle, Closed, Context, Gap, Hash, Pin
+from .interfaces import CaseForSuccess, PlanSettings
+from .item_review import REVIEW_PIN, ItemReview, opportunity_item, review_items, selection
+from .knowledge import build_knowledge_graph
+from .knowledge_admission import OfflineKnowledgeInbox
+from .knowledge_edition import TRUTH_CATALOGUE, EditionContent, EditionDraft, EditionSealNode
+from .knowledge_intake import OperatorIntakeNode, StatementReceiptAdapter
+from .knowledge_spe import operator_data
+from .live_prompts import LivePrompts
+from .native_state import decode
+from .native_worker import ActivityJournal, ActivityWorker, make_worker, start_workload
+from .native_workflow import Response, SPEWorkflow
+from .observation import MemoryOutbox, ObserverV2
+from .operator_intake import Fact, OperatorRegistry
+from .opportunity import build_opportunity
+from .opportunity_levers import DatedRules
+from .opportunity_triage import CaseDraft, CriterionResult, EditionInputs, IdeaInputs
+from .plan_graph import build_plan_graph
+from .plan_writer import CompletedOpportunity, PlanWriter
+from .provider_ledger import ProviderLedger
+from .provider_routing import RoutedAdapter
+from .receipt_verifier import OPERATOR_ROLE
+from .review_authority import SignedReviewReceipt
+from .run_report import RunReports, phoenix_link, safe_url, stage_snapshot, temporal_link, wire
+from .run_scoring import RunScoring
+from .runtime_config import RuntimeConfig, parse_private_document
+from .truth_loop import FeedbackPort, TruthLoop, scope_of
+
+WORKFLOW_VERSION = "temporal-next-v1"
+
+
+class Admission(Closed):
+    context: Context
+    rights: Pin
+    policy: Pin
+    rubric: Pin
+    cycle_id: ID | None = None
+
+
+class KnowledgeAdmission(Admission):
+    kind: Literal["knowledge"]
+    prior_edition: Pin
+    operator_inbox_ref: Pin
+    operators: tuple[str, ...]
+    batches: tuple[Batch, ...]
+    source_facts: tuple[Fact, ...] = ()
+    gaps: tuple[Gap, ...] = ()
+
+    def state(self):
+        return {"prior_edition": self.prior_edition, "operator_inbox_ref": self.operator_inbox_ref,
+                "gaps": self.gaps, "intake": ()}
+
+
+class OpportunityAdmission(Admission):
+    kind: Literal["opportunity"]
+    bundle: Bundle
+    rules: DatedRules
+    edition: EditionInputs
+    ideas: dict[str, IdeaInputs]
+
+    def state(self):
+        return {"bundle": self.bundle, "world_digest": self.edition.edition.sha256}
+
+
+class PlanSource(Closed):
+    cycle_id: str
+    input_digest: Hash
+    edition: Pin
+    charter_ref: Pin
+    ideas: dict[str, Pin]
+    criteria: dict[str, tuple[CriterionResult, ...]]
+    cases: tuple[CaseForSuccess, ...]
+    case_bodies: dict[str, CaseDraft]
+    gaps: tuple[Gap, ...]
+    recommendation_evidence: dict[str, Pin]
+
+    def completed(self):
+        # Keep the validated nested objects rather than converting them back to dicts.
+        return CompletedOpportunity(**dict(self))
+
+
+class PlanAdmission(Admission):
+    kind: Literal["plan"]
+    source: PlanSource
+    previous_input: Hash | None = None
+
+    def state(self):
+        return {
+            "world_digest": self.source.edition.sha256, "charter_ref": self.source.charter_ref,
+            "cases": self.source.cases, "settings": PlanSettings(sink="off"),
+            "w2_cycle_id": self.source.cycle_id, "w2_input_digest": self.source.input_digest,
+            "last_completed_plan_input_digest": self.previous_input,
+        }
+
+
+ADMISSION = TypeAdapter(Annotated[
+    KnowledgeAdmission | OpportunityAdmission | PlanAdmission, Field(discriminator="kind"),
+])
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = path.stat()
+    if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise PermissionError("SPE state must be owned by the worker user and inaccessible to group/others")
+    return path
+
+
+def write_immutable(path: Path, data: bytes):
+    """Fsync content before exposing the name; an approval retry must match the bytes."""
+    with NamedTemporaryFile(dir=path.parent) as staged:
+        staged.write(data)
+        staged.flush()
+        os.fsync(staged.fileno())
+        try:
+            path.hardlink_to(staged.name)
+        except FileExistsError:
+            if path.read_bytes() != data:
+                raise ValueError("different bytes already exist under this pin") from None
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def worker_lease(state_dir):
+    with (state_dir / "worker.lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("another worker already writes this state directory") from None
+        yield
+
+
+def load_admission(state: Path, pin: str):
+    raw = (state / "admissions" / f"{pin}.json").read_bytes()
+    if sha256(raw).hexdigest() != pin:
+        raise ValueError("admission bytes do not match the configured digest")
+    return parse_private_document(raw, ADMISSION.validate_json, "admission manifest")
+
+
+def edition_content(state: Path) -> EditionContent:
+    return EditionContent(
+        lambda pin: (state / "content" / pin.sha256).read_bytes(),
+        lambda pin, body: write_immutable(state / "content" / pin.sha256, body),
+    )
+
+
+def has_runs(journal: Path) -> bool:
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qualified_runs'").fetchone() is None:
+            return False
+        return db.execute("SELECT 1 FROM qualified_runs LIMIT 1").fetchone() is not None
+
+
+class Runtime:
+    def __init__(self, path: Path, *, tracer=None, adapter=None):
+        self.config = parse_private_document(
+            path.read_bytes(), RuntimeConfig.model_validate_json, "runtime configuration",
+        )
+        self.root = path.resolve().parent
+        self.state = private_dir(self.root / self.config.state_dir)
+        for directory in ("content", "admissions", "reports", "inbox-snapshots"):
+            private_dir(self.state / directory)
+        self.adapter = adapter or RoutedAdapter(self.config.models, enabled=self.config.live_models)
+        journal = self.state / "activity-journal.db"
+        ledger = self.state / "provider-ledger.db"
+        # Concurrent check/start/serve commands must see either a fresh or a complete pair.
+        directory_fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            databases = ((journal, "steps"), (ledger, "provider_calls"))
+            if journal.is_file() and not ledger.exists() and not has_runs(journal):
+                # Owner intake (truths, decisions) may create the journal before the first run.
+                # No run has been recorded, so a fresh ledger cannot hide lost provider calls.
+                databases = ((journal, "steps"),)
+            if journal.exists() or ledger.exists() or (self.state / "activity-journal.db.locks").exists():
+                for path, table in databases:
+                    if not path.is_file():
+                        raise ValueError(f"incomplete worker state: missing {path.name}")
+                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                        found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                           (table,)).fetchone()
+                    if found is None:
+                        raise ValueError(f"incomplete worker state: missing {table} in {path.name}")
+            self.journal = ActivityJournal(journal)
+            self.ledger = ProviderLedger(ledger, self.adapter, self.config.budget)
+        finally:
+            os.close(directory_fd)
+        with closing(self.journal.connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS edition_decisions(
+                    workflow TEXT NOT NULL, receipt TEXT NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY(workflow, receipt));
+                CREATE TABLE IF NOT EXISTS qualified_runs(
+                    workflow TEXT PRIMARY KEY, configuration TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS qualified_cycle_stages(
+                    cycle TEXT NOT NULL, stage TEXT NOT NULL, workflow TEXT NOT NULL,
+                    PRIMARY KEY(cycle, stage));
+            """)
+        self.truth = TruthLoop(self.journal)
+        self.model_config_pin = digest({
+            "model_routing": wire(self.config.models), "budget": wire(self.config.budget),
+            "live_models": self.config.live_models,
+            **({"truth_inbox": self.config.truth.inbox} if self.config.truth else {}),
+        })
+        self.inbox = OfflineKnowledgeInbox(self.state / "inbox-snapshots")
+        self.content = edition_content(self.state)
+        self.reports = RunReports(self.state / "reports")
+        self.tracer = tracer
+        self.scorer = RunScoring(ObserverV2(MemoryOutbox(), workflow_version=WORKFLOW_VERSION), tracer)
+        self.admissions = {pin: load_admission(self.state, pin) for pin in self.config.admissions}
+
+        self.config.trust.verifier(self.root, self.journal.receipt_ledger("qualification"))
+        if any(isinstance(item, KnowledgeAdmission) for item in self.admissions.values()):
+            self.config.trust.verifier(self.root, self.journal.receipt_ledger("qualification"), role=OPERATOR_ROLE)
+
+    def workflow_id(self, admission: Admission):
+        return "spe/" + digest([
+            self.config.server.namespace, admission.kind, admission.context.task_id,
+            admission.context.revision_id, admission.context.operation_id,
+        ])
+
+    def cycle_key(self, admission: Admission) -> str | None:
+        if admission.cycle_id is None:
+            return None
+        context = admission.context
+        return "spe/cycle/" + digest([
+            self.config.server.namespace, context.task_id, context.revision_id,
+            context.coordination_id, wire(context.release), admission.cycle_id,
+        ])
+
+    def bound_admission(self, request, runtime):
+        admission = self.admissions.get(request.binding)
+        if (admission is None or request.kind != admission.kind or runtime.context != admission.context
+                or runtime.workflow_id != self.workflow_id(admission)):
+            raise ApplicationError("No matching admitted workload", non_retryable=True)
+        options = digest([request.binding, self.model_config_pin])
+        transaction = self.journal.current.get()
+        if transaction is None:
+            with closing(self.journal.connect()) as db:
+                row = db.execute("SELECT configuration FROM qualified_runs WHERE workflow=?",
+                                 (runtime.workflow_id,)).fetchone()
+        else:
+            row = transaction.execute("SELECT configuration FROM qualified_runs WHERE workflow=?",
+                                      (runtime.workflow_id,)).fetchone()
+        if row != (options,):
+            raise ApplicationError("Admitted inputs or model settings changed since start", non_retryable=True)
+        return admission
+
+    def resolve(self, request, runtime):
+        admission = self.bound_admission(request, runtime)
+        return self.workload(admission, runtime.workflow_id)
+
+    def edition_truths(self, admission):
+        if not self.config.truth or isinstance(admission, KnowledgeAdmission):
+            return []
+        edition = admission.edition.edition if isinstance(admission, OpportunityAdmission) else admission.source.edition
+        return [row for row in operator_data(self.content, {"prior_edition": edition}, admission.context.cutoff)
+                if row.get("status") == "true"]
+
+    def workload(self, admission: Admission, workflow_id):
+        review = self.config.trust.verifier(self.root, self.journal.receipt_ledger(workflow_id + "/review"))
+        model = self.ledger.scoped(workflow_id)
+        if self.config.server.auth == "local-dev" and self.config.live_models:
+            model = LivePrompts(model, admission, self.content)
+        feedback = self.truth.feedback(workflow_id)
+        if feedback or self.config.truth:
+            model = FeedbackPort(model, feedback, self.config.truth is not None, self.edition_truths(admission))
+        if isinstance(admission, KnowledgeAdmission):
+            operator = self.config.trust.verifier(
+                self.root, self.journal.receipt_ledger(workflow_id + "/operator"), role=OPERATOR_ROLE,
+            )
+            intake = OperatorIntakeNode(
+                inbox_for=self.inbox.resolve, write_accepted=self.content.accept,
+                registry=OperatorRegistry(operators=admission.operators),
+                verifier=StatementReceiptAdapter(operator, admission.policy, self.truth.submission_time),
+                catalogue=TRUTH_CATALOGUE.slots,
+            )
+            rejected = frozenset(r["key"] for r in feedback if r.get("kind") == "item" and not r["selected"])
+            seal = EditionSealNode(self.content, admission.rights, lambda _: admission.source_facts, rejected=rejected)
+
+            def remember(decision):
+                db = self.journal.current.get()
+                if db is None:
+                    raise RuntimeError("edition decisions require the activity transaction")
+                data = json.dumps(wire(decision), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                db.execute("INSERT INTO edition_decisions VALUES (?,?,?)", (workflow_id, decision.receipt_id, data))
+
+            workload = build_knowledge_graph(
+                intake=intake, seal=seal, fetch=lambda _: admission.batches, model_port=model, verifier=review,
+                rubric=admission.rubric, policy=admission.policy, record_decision=remember,
+                offline_inbox=self.inbox, workflow_version=WORKFLOW_VERSION, tracer=self.scorer,
+            )
+        elif isinstance(admission, OpportunityAdmission):
+            seen = {r["key"] for r in feedback if r.get("kind") == "proposed"}
+            workload = build_opportunity(
+                model_port=model, verifier=review, rules=admission.rules, edition=admission.edition,
+                ideas=admission.ideas, workflow_version=WORKFLOW_VERSION,
+                policy_digest=admission.policy.sha256, tracer=self.scorer,
+                already_proposed=lambda scout: opportunity_item(admission, scout).key in seen,
+            )
+        else:
+            return build_plan_graph(
+                writer=PlanWriter(self.content, admission.rights, lambda *_: admission.source.completed()),
+                model_port=model, verifier=review, rubric_ref=admission.rubric,
+                workflow_version=WORKFLOW_VERSION, policy_digest=admission.policy.sha256, tracer=self.scorer,
+            )
+
+        original_review = workload.steps["final_review"]
+
+        def item_decision(state, runtime):
+            response = runtime.response
+            try:
+                envelope = SignedReviewReceipt.model_validate_json(response["envelope"])
+            except (TypeError, ValueError, KeyError):
+                return original_review(state, runtime)
+            receipt = envelope.receipt
+            feedback_rows, updates = [], {}
+            if receipt.candidate and receipt.candidate.id == REVIEW_PIN:
+                binding = state["interrupt_payload"].binding
+                if codes := review.verify(envelope, binding):
+                    return {"decision": None, "refusals": (*state.get("refusals", ()), tuple(codes))}
+                try:
+                    ballot = self.content.get(receipt.candidate, ItemReview)
+                    decision, output, updates, feedback_rows = selection(self.content, admission, state, ballot)
+                    parent = admission.prior_edition if admission.kind == "knowledge" else admission.edition.edition
+                    if (decision != response["decision"] or receipt.subject != ballot.subject
+                            or receipt.parent_edition != parent or receipt.approved_output != output
+                            or receipt.continuation_id != runtime.workflow_run_id):
+                        raise ValueError("Item selection does not match the signed receipt")
+                except (KeyError, ValueError, OSError):
+                    return {"decision": None, "refusals": (*state.get("refusals", ()), ("selection_mismatch",))}
+            result = original_review(state, runtime)
+            if result.get("decision") is None:
+                return result
+            if response["decision"] == "reject":
+                feedback_rows = [
+                    {"kind": "item", "key": item.key, "item_id": item.id, "slot": item.slot,
+                     "source": item.source, "fingerprint": item.fingerprint, "selected": False,
+                     "note": "The owner rejected the whole stage."}
+                    for item in review_items(self.content, admission, state).values()
+                ]
+            if feedback_rows:
+                self.truth.remember_items(self.journal.current.get(),
+                                          scope_of(self.config.server.namespace, admission.context),
+                                          runtime.workflow_run_id, admission.kind, feedback_rows)
+            return {**result, **updates}
+
+        return replace(workload, steps={**workload.steps, "final_review": item_decision})
+
+    def report(self, request, runtime):
+        admission = self.bound_admission(request, runtime)
+        span = trace.get_current_span().get_span_context()
+        link = temporal_link(self.config.temporal_ui_base, activity.info().namespace,
+                             runtime.workflow_id, runtime.workflow_run_id)
+        state = decode(request.state)
+        snapshot = stage_snapshot(
+            request.kind, state, self.content, temporal=link,
+            phoenix=phoenix_link(self.config.phoenix_trace_base, span.trace_id if span.is_valid else None),
+        )
+        if request.kind == "knowledge" and state.get("prior_edition"):
+            source = {"prior_edition": state["artifact"].pin} if state.get("artifact") else state
+            snapshot["truths"] = [row for row in operator_data(self.content, source, admission.context.cutoff)
+                                  if row.get("status") == "true"]
+        else:
+            snapshot["truths"] = self.edition_truths(admission)
+        for truth in snapshot["truths"]:
+            source = truth.get("source", "")
+            if source.lower().startswith(("http:", "https:")):
+                truth["source"] = safe_url(source) or "Source URL withheld"
+        snapshot["feedback"] = self.truth.feedback(runtime.workflow_id)
+        snapshot["used_feedback"] = bool(state.get("usage"))
+        cycle = self.cycle_key(admission)
+        run_key = cycle or f"{runtime.workflow_id}/{runtime.workflow_run_id}"
+        title = f"Cycle {admission.cycle_id}" if cycle else runtime.workflow_id
+        report = self.reports.write(run_key, title, request.kind, request.phase, snapshot)
+        if admission.kind == "opportunity" and request.phase == "awaiting_review":
+            proposed = [{"kind": "proposed", "item_id": i.id, "key": i.key}
+                        for i in review_items(self.content, admission, state).values()]
+            with closing(self.journal.connect()) as db, db:
+                self.truth.remember_items(db, scope_of(self.config.server.namespace, admission.context),
+                                          runtime.workflow_run_id, admission.kind, proposed)
+        if request.phase in {"completed", "failed", "cancelled"}:
+            self.truth.record(scope_of(self.config.server.namespace, admission.context), runtime.workflow_run_id,
+                              request.kind, state.get("desk_results", ()), snapshot["scores"],
+                              f"{span.trace_id:032x}" if self.config.trace.enabled and span.is_valid else None)
+        return report
+
+    def handler(self):
+        return ActivityWorker(self.journal, {}, resolve=self.resolve, report=self.report, tracer=self.tracer)
+
+    async def start(self, client, pin):
+        admission = self.admissions[pin]
+        workflow_id = self.workflow_id(admission)
+        state = admission.state()
+        options = digest([pin, self.model_config_pin])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO qualified_runs VALUES (?,?)", (workflow_id, options))
+            row = db.execute("SELECT configuration FROM qualified_runs WHERE workflow=?", (workflow_id,)).fetchone()
+            if row != (options,):
+                raise ValueError("use the original inputs and model settings to continue this operation")
+            if cycle := self.cycle_key(admission):
+                db.execute("INSERT OR IGNORE INTO qualified_cycle_stages VALUES (?,?,?)",
+                           (cycle, admission.kind, workflow_id))
+                owner = db.execute("SELECT workflow FROM qualified_cycle_stages WHERE cycle=? AND stage=?",
+                                   (cycle, admission.kind)).fetchone()
+                if owner != (workflow_id,):
+                    raise ValueError("this cycle already has a different operation for this stage")
+            scope = scope_of(self.config.server.namespace, admission.context)
+
+            def admit_inbox(connection):
+                config = self.config.truth
+                if config.operator not in admission.operators:
+                    raise ValueError("The truth operator is not named in this admission.")
+                return self.inbox.admit(
+                    state, inbox=private_dir(self.root / config.inbox), include=admission.operator_inbox_ref,
+                    approved=self.truth.approved(connection, scope),
+                )["operator_inbox_ref"]
+
+            freeze_inbox = isinstance(admission, KnowledgeAdmission) and self.config.truth
+            frozen = self.truth.freeze(db, workflow_id, scope, admit_inbox if freeze_inbox else None)
+            if frozen:
+                state["operator_inbox_ref"] = Pin.model_validate_json(frozen)
+        workload = self.workload(admission, workflow_id)
+        workload = replace(workload, metadata={**(workload.metadata or {}), "qualified_report": True})
+        return await start_workload(
+            client, self.config.server.task_queue, workflow_id, pin, workload, state,
+            context=admission.context,
+        )
+
+    def check(self):
+        cycle_stages = set()
+        for manifest in self.admissions.values():
+            if cycle := self.cycle_key(manifest):
+                stage = (cycle, manifest.kind)
+                if stage in cycle_stages:
+                    raise ValueError("admit only one operation per cycle stage")
+                cycle_stages.add(stage)
+            if isinstance(manifest, KnowledgeAdmission):
+                self.inbox.resolve(manifest.operator_inbox_ref)
+                self.content.get(manifest.prior_edition, EditionDraft)
+                if any(batch.cutoff > manifest.context.cutoff
+                       or batch.learned_cutoff > manifest.context.learned_cutoff for batch in manifest.batches):
+                    raise ValueError("intake batch extends beyond the admitted cutoff")
+                roles = ("desk_analyst", "reviewer")
+            elif isinstance(manifest, OpportunityAdmission):
+                if (manifest.context != manifest.bundle.context
+                        or manifest.edition.edition != manifest.bundle.world.edition):
+                    raise ValueError("opportunity admission has mismatched context or edition")
+                roles = ("buyer_scout", "capability_scout", "market_transfer_scout",
+                         "synthesis_editor", "challenger", "reviewer")
+            else:
+                self.content.get(manifest.source.edition, EditionDraft)
+                roles = ("plan_writer", "reviewer")
+            for role in roles:
+                self.config.models.route(role, "primary")
+            self.workload(manifest, self.workflow_id(manifest))
+
+
+async def deliver_review(handle, pending, decision, envelope):
+    if len(envelope.encode()) > 16384:
+        raise ValueError("signed envelope is too large")
+    await handle.execute_update(
+        SPEWorkflow.human_approval, Response(pending.token, {"decision": decision, "envelope": envelope}),
+        id=digest([pending.token, envelope]),
+    )
+
+
+async def run(args):
+    provider = create_tracer_provider()
+    trace.set_tracer_provider(provider)
+    runtime = Runtime(args.config, tracer=provider.get_tracer("spe-runtime"))
+    runtime.check()
+    settings = runtime.config
+    if args.command == "check":
+        print(f"Qualified configuration: {len(runtime.admissions)} admitted runs; no connection made.")
+        return
+    if settings.trace.enabled:
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.trace.endpoint)))
+    client = await settings.server.connect(plugins=[OpenTelemetryPlugin()])
+    try:
+        if args.command == "serve":
+            with worker_lease(runtime.state):
+                await make_worker(client, settings.server.task_queue, runtime.handler()).run()
+        elif args.command == "start":
+            handle = await runtime.start(client, args.admission)
+            print(f"{handle.id} {handle.result_run_id}")
+            if cycle := runtime.cycle_key(runtime.admissions[args.admission]):
+                print(f"Cycle report: {runtime.reports.path / digest(cycle)}", file=sys.stderr)
+        else:
+            admission = runtime.admissions[args.admission]
+            handle = client.get_workflow_handle(runtime.workflow_id(admission), run_id=args.run_id)
+            pending = await handle.query(SPEWorkflow.pending)
+            if pending is None or pending.channel != "human_approval":
+                raise ValueError("this run does not have a pending human approval")
+            envelope = args.envelope.read_text()
+            await deliver_review(handle, pending, args.decision, envelope)
+            print("Signed envelope delivered; inspect the run report for its disposition.")
+    finally:
+        provider.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="Validate bindings without network or model calls")
+    commands.add_parser("serve", help="Run the qualified Temporal worker")
+    start = commands.add_parser("start", help="Start a pinned, admitted workload")
+    start.add_argument("admission")
+    review = commands.add_parser("review", help="Deliver an externally signed human decision")
+    review.add_argument("admission")
+    review.add_argument("run_id")
+    review.add_argument("decision", choices=("approve", "reject", "change"))
+    review.add_argument("envelope", type=Path)
+    try:
+        asyncio.run(run(parser.parse_args()))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

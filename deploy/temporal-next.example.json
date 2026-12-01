@@ -1,0 +1,68 @@
+{
+  "state_dir": "spe-private-state",
+  "server": {
+    "address": "temporal.example:7233",
+    "namespace": "spe-private",
+    "task_queue": "spe-private",
+    "auth": "mtls",
+    "root_ca_file_ref": "SPE_TEMPORAL_CA_FILE",
+    "client_cert_file_ref": "SPE_TEMPORAL_CERT_FILE",
+    "client_key_file_ref": "SPE_TEMPORAL_KEY_FILE"
+  },
+  "trust": {
+    "audience": "spe-private",
+    "registry": "spe-approval-public-keys.json",
+    "revocations": "spe-approval-revocations.json"
+  },
+  "models": {
+    "providers": {
+      "desk-subscription": {
+        "transport": "codex",
+        "model": "configured-codex-model",
+        "max_input_bytes": 100000,
+        "max_input_tokens": 100000,
+        "max_output_tokens": 2048
+      },
+      "review-subscription": {
+        "transport": "claude",
+        "model": "configured-claude-model",
+        "max_input_bytes": 100000,
+        "max_input_tokens": 100000,
+        "max_output_tokens": 2048
+      },
+      "scout-local": {
+        "transport": "compatible",
+        "model": "configured-local-model",
+        "endpoint_ref": "SPE_LOCAL_MODEL_ENDPOINT",
+        "max_input_bytes": 20000,
+        "max_input_tokens": 20000,
+        "max_output_tokens": 1024
+      },
+      "paid-example": {
+        "transport": "openai",
+        "model": "configured-api-model",
+        "credential_ref": "SPE_OPENAI_CREDENTIAL",
+        "max_input_bytes": 20000,
+        "max_input_tokens": 20000,
+        "max_output_tokens": 1024
+      }
+    },
+    "roles": {
+      "desk_analyst": {"primary": "desk-subscription"},
+      "reviewer": {"primary": "review-subscription"},
+      "buyer_scout": {"primary": "scout-local"},
+      "capability_scout": {"primary": "scout-local"},
+      "market_transfer_scout": {"primary": "scout-local"},
+      "synthesis_editor": {"primary": "scout-local"},
+      "challenger": {"primary": "scout-local"},
+      "plan_writer": {"primary": "desk-subscription"}
+    }
+  },
+  "budget": {
+    "stage_tokens": 250000,
+    "monthly_tokens": 2000000
+  },
+  "live_models": false,
+  "temporal_ui_base": "https://temporal-ui.example",
+  "admissions": []
+}

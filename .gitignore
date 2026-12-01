@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.runtime/
+/evidence/
+*.db
+*.db-shm
+*.db-wal
+dist/
+/deploy/local-live/state/
+/deploy/local-live/trust/
+/deploy/local-live/active.json
+/deploy/local-live/operator-inbox/
+/deploy/local-live/truth.json
+/deploy/local-live/state-attempts-*/

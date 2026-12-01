@@ -1,0 +1,128 @@
+{
+  "recording": "current/spe-ab-run.cNjoEd-v2-new.01a2271b-2220-756b-8dac-984c646b6ec7.history.json",
+  "replies": {
+    "spe": {
+      "fact_ids": []
+    },
+    "livepeer": {
+      "result": {
+        "desk": "livepeer",
+        "coverage": {
+          "status": "complete",
+          "scope": "livepeer",
+          "missing": []
+        },
+        "fact_ids": [],
+        "proposals": [
+          {
+            "statement": "The recorded Livepeer sample has one source record.",
+            "source": "Recorded batch, record revision 1."
+          }
+        ]
+      },
+      "returns": []
+    },
+    "world_technology": {
+      "result": {
+        "desk": "world_technology",
+        "coverage": {
+          "status": "complete",
+          "scope": "world_technology",
+          "missing": []
+        },
+        "fact_ids": []
+      },
+      "returns": []
+    },
+    "market_competitor": {
+      "result": {
+        "desk": "market_competitor",
+        "coverage": {
+          "status": "complete",
+          "scope": "market_competitor",
+          "missing": []
+        },
+        "fact_ids": []
+      },
+      "returns": []
+    },
+    "reviewer": {
+      "outcome": "pass",
+      "findings": [
+        {
+          "check_id": "fixture-pass",
+          "detail": "Fixture coverage finding.",
+          "severity": "note",
+          "evidence_refs": [
+            {
+              "id": "knowledge-edition",
+              "version": "1",
+              "sha256": "8e45cc6181b30e970166cf2548e7c02ed3040ceaf631993fcb1537c43f63d5ce"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "batch": {
+    "schema": "spe.intake.v1",
+    "pin": {
+      "id": "fixture",
+      "version": "1",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "source_id": "source",
+    "connector": {
+      "id": "fixture",
+      "version": "1",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "policy": {
+      "id": "fixture",
+      "version": "1",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "mode": "incremental",
+    "window": {
+      "start": "2026-11-27T00:00:00Z",
+      "end": "2026-11-27T00:00:00Z"
+    },
+    "cutoff": "2026-11-27T00:00:00Z",
+    "learned_cutoff": "2026-11-27T00:00:00Z",
+    "cursor_before": null,
+    "cursor_after": null,
+    "records": [
+      {
+        "native_id": "record",
+        "revision": "1",
+        "origin_group": "source",
+        "url": "https://example.test/record",
+        "published_at": "2026-11-27T00:00:00Z",
+        "updated_at": null,
+        "fetched_at": "2026-11-27T00:00:00Z",
+        "learned_at": "2026-11-27T00:00:00Z",
+        "content": {
+          "pin": {
+            "id": "fixture",
+            "version": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "private_path": "fixtures/record.json",
+          "rights_ref": {
+            "id": "fixture",
+            "version": "1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        },
+        "deleted": false
+      }
+    ],
+    "coverage": {
+      "status": "complete",
+      "scope": "all",
+      "missing": []
+    },
+    "errors": [],
+    "commit_id": null
+  }
+}
