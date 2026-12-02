@@ -18,6 +18,15 @@ together. The command does not schedule future work or publish results.
   reply and input recordings. Set `SPE_AB_TEMPORAL` to the pinned Temporal CLI
   if not using the lab copy. For shared acceptance, run
   `shared/run-suite-b2.sh /path/to/this/checkout` from the B2 lab.
+- Public CI installs the official Temporal CLI and runs the full standalone
+  suite against local servers. The grading tests use a disposable Phoenix
+  service with a synthetic project. Pytest lists three collection skips and one
+  report-test skip when the external B2 recordings are absent. Those entries
+  cover ten lab cases. CI fails on any other skip. Full lab qualification also
+  requires the original S11 and V2 files in `tests/fixtures/` and the old worker
+  at `73bde03`. When the old commit is outside the checkout's history, set
+  `SPE_AB_BASELINE_ARCHIVE` to a trusted Git archive of its worker, source
+  and contract fixture. The recovery test checks the embedded commit ID.
 - The retained replay archive contains 26 pre-child histories from the
   baseline lane’s `run.PtR159` (flat B2 base `73bde03`) and the native
   parent plus three children from the reference build `8de913b` archive-test `run.cNjoEd`.

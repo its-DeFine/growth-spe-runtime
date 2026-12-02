@@ -4,7 +4,7 @@ The Growth SPE uses evidence to decide which ideas for growing Livepeer demand d
 
 ## From evidence to a plan
 
-One cycle has three human decisions. The owner chooses which claims to accept, which opportunities to pursue, and whether to keep the resulting plan.
+One cycle has three human decisions. The owner chooses which claims to accept, which opportunities to pursue, and which plan recommendations and research tests to keep.
 
 1. **Collect the sources.** The collector saves records with their source links and retrieval times. A forum post proposing a pilot documents that someone suggested it. A claim that the pilot ran needs a source showing what happened.
 
@@ -27,7 +27,7 @@ One cycle has three human decisions. The owner chooses which claims to accept, w
 
    Scouts can combine multiple reviewed sources into a new idea. The review distinguishes sourced observations from the proposed arrangement and identifies how repeat usage would reach Livepeer. The editor records why each idea was kept, merged, deferred or excluded. The owner selects which ideas go into planning.
 
-5. **Review the plan.** The plan writer proposes the next action, who would own it, what it would cost, how to measure the result and when to stop. If the buyer or delivery route is uncertain, the plan can investigate that question first. The owner reviews the complete plan and decides whether to keep it in the private queue. Execution, spending and publication require separate decisions.
+5. **Review the plan.** The plan writer proposes the next action, who would own it, what it would cost, how to measure the result and when to stop. If the buyer or delivery route is uncertain, the plan can investigate that question first. The owner can keep all, some or none of the recommendations and research tests, and add feedback to each. A recommendation includes its dependent actions. Preview the selection, then sign once to finish the edition. Execution, spending and publication require separate decisions.
 
 Temporal saves progress at each stage so a run can pause for review and resume after a signed decision. Stages that share a cycle ID can appear in one private HTML or Markdown report.
 
@@ -49,6 +49,7 @@ To plan incentives from Pendle yield tokens (YTs) held until maturity, put the r
 
 - [Review source choices and guide future research](docs/LIVE-RUN.md#review-source-choices-and-give-the-next-run-guidance). Rate what the agents show, check a hunch against sources, or sign a premise for the next Knowledge edition.
 - [Run one private cycle](docs/LIVE-RUN.md#current-private-cycle-with-an-external-signer) with signed operator input, agent-drafted proposals and individual human decisions.
+- [Grade role outputs in Phoenix](docs/PHOENIX-GRADING.md) and use approved feedback in a later edition.
 - [Developer overview and offline demo](docs/OVERVIEW.md) — follow one cycle and try the captioning example using only Python and the included sample data.
 - [Native worker guide](docs/TEMPORAL-NEXT.md) — install the locked dependencies, prepare private inputs, submit a signed review and recover a run. The command is `spe-temporal`.
 - [Live run guide](docs/LIVE-RUN.md), [truth loop](docs/TRUTH-LOOP.md) and [item review and memory](docs/REVIEW-AND-MEMORY.md) — run a real cycle, tell the runtime what is true, and review items one by one.

@@ -54,6 +54,7 @@ from .qualified_worker import (
 )
 from .receipt_verifier import OPERATOR_ROLE
 from .research_notebook import Notebook
+from .plan_outbox import selected_plan_approved
 from .research_review import cycle_report
 from .routes import FinalReviewOutcome
 from .run_report import replace_file, temporal_link
@@ -72,6 +73,32 @@ def scheduled_terminal(current):
         finished in {"knowledge: rejected", "opportunity: rejected", "plan: rejected"}
         and bool(current.get("rejection_receipt"))
     )
+
+
+def completed_plan_outcome(result, sections):
+    draft = result["draft"]
+    selective = selected_plan_approved(result)
+    if selective:
+        row = result.get("owner_plan")
+        if not row or row.payload_sha256 != result["approved_digest"]:
+            raise ValueError("The selected plan differs from its private outbox.")
+    plan = sections.get("plan", {})
+    tests = [gap.model_dump(mode="json", by_alias=True) for gap in draft.research
+             if gap.discriminator == "conditional_research"]
+    if selective:
+        gaps = [gap.resume_condition if gap.discriminator == "conditional_research" else gap.knowledge_request
+                for gap in draft.research if gap.status != "resolved"]
+        if plan.get("research", []) != tests or plan.get("gaps") != gaps:
+            raise ValueError("The reported research differs from the selected Plan.")
+    research_only = bool(draft.research and not draft.ideas and not draft.decision_line
+                         and plan.get("research", []) == tests and (tests or selective))
+    if not (all(sections.get(k, {}).get("phase") == "completed"
+                and sections[k].get("decision") in ("approve", "change") for k in ("knowledge", "opportunity", "plan"))
+            and plan["decision"] == ("change" if selective else "approve")
+            and plan["plans"] == [idea.model_dump(mode="json", by_alias=True) for idea in draft.ideas]
+            and (plan["plans"] or research_only)):
+        raise ValueError("The final report does not confirm the signed private plan.")
+    return "approved research plan" if research_only else "approved"
 
 
 def rejection_receipt(runtime, workflow_id, kind, result):
@@ -155,6 +182,16 @@ def bind_cycle_context(template, config, state, current):
             pin = freeze_packet(content, template.parent / location)
             binding = {"cycle": current["cycle"], "models": routes,
                        "private_context": pin.model_dump(mode="json")}
+            if (config.get("phoenix_grading") or {}).get("enabled") is True:
+                from .phoenix_grading import previous_role_grades
+
+                settings = RuntimeConfig.model_validate_json(json.dumps(config))
+                before = datetime.fromisoformat(current["started"])
+                scope = scope_of(settings.server.namespace, knowledge_context(current["cycle"], before))
+                grades = previous_role_grades(state, config=settings, cycle=current["cycle"], scope=scope, before=before)
+                binding["role_coaching"] = {
+                    "scope": scope, "settings": digest(settings.phoenix_grading.model_dump(mode="json")), "stages": grades,
+                }
             write_immutable(journal, canonical(binding).encode())
     except (ValueError, KeyError, TypeError, OSError) as error:
         changed = {**current, "private_context_state": "incomplete_context"}
@@ -326,9 +363,9 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None, *
                 if owner_review and owner_review.artifact_click:
                     print(f"Opening the bound {kind.title()} review. Waiting for your decision.", flush=True)
                 else:
-                    item_command = ("Review individual items: scripts/review.sh items\n" if kind != "plan" else "")
                     print(
-                        f"Signed review required. Read {report}\nReview binding: {path}\n{item_command}"
+                        f"Signed review required. Read {report}\nReview binding: {path}\n"
+                        "Review individual items: scripts/review.sh items\n"
                         f"Inspect: scripts/review.sh show --cli\n"
                         f"Whole stage: scripts/review.sh approve or scripts/review.sh reject",
                         flush=True,
@@ -496,7 +533,7 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
                       if "private_context" in inputs else None)
             with db:
                 verify_edition_budget(db, config, context, cycle, enroll=True)
-            port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle)
+            port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle, config=config)
             if discovery:
                 from .source_discovery import discover_sources
 
@@ -759,10 +796,12 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                         print(f"The reviewed opportunities have no supported plan actions. Read the gaps in {report}.", flush=True)
                         return
                 else:
-                    approved = outcome == FinalReviewOutcome.APPROVE and result.get("draft")
+                    approved = result.get("draft") and (outcome == FinalReviewOutcome.APPROVE or selected_plan_approved(result))
                 if not approved:
                     explicit = expected_cycle or (owner_review and owner_review.artifact_click)
-                    if explicit and outcome == FinalReviewOutcome.REJECT:
+                    # A signed item ballot can decline every Plan item on either review entry point.
+                    plan_items_declined = kind == "plan" and result.get("draft") is None
+                    if (explicit or plan_items_declined) and outcome == FinalReviewOutcome.REJECT:
                         receipt = rejection_receipt(runtime, handle.id, kind, result)
                         if receipt:
                             current.update(finished=f"{kind}: rejected", rejection_receipt=receipt)
@@ -777,23 +816,10 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                         f"{current['finished']}. Inspect {report} for the decision, gaps or missing inputs."
                     )
             sections = read(report.parent / "stages.json")
-            draft = result["draft"]
-            research = [gap.model_dump(mode="json", by_alias=True) for gap in draft.research
-                        if gap.discriminator == "conditional_research"]
-            research_only = bool(research and not draft.ideas and not draft.decision_line
-                                 and sections.get("plan", {}).get("research") == research
-                                 and sections["plan"].get("plans") == [])
-            if not (
-                report.is_file()
-                and all(
-                    sections.get(k, {}).get("phase") == "completed"
-                    and sections[k].get("decision") in (("approve",) if k == "plan" else ("approve", "change"))
-                    for k in ("knowledge", "opportunity", "plan")
-                )
-                and (sections["plan"]["plans"] or research_only)
-            ):
-                raise ValueError("The final report does not confirm three approvals and a private plan")
-            current["finished"] = "approved research plan" if research_only else "approved"
+            if not report.is_file():
+                raise ValueError("The final private report is missing.")
+            current["finished"] = completed_plan_outcome(result, sections)
+            research_only = current["finished"] == "approved research plan"
             save(state / "current.json", current)
             edition_progress.milestone("plan/approved", "You approved a plan for further research." if research_only else
                                       "You approved the plan. The edition is complete.")

@@ -12,6 +12,7 @@ import stat
 import sys
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -46,7 +47,7 @@ from .opportunity_levers import DatedRules
 from .opportunity_triage import CaseDraft, CriterionResult, EditionInputs, IdeaInputs
 from .plan_graph import build_plan_graph
 from .plan_writer import CompletedOpportunity, PlanWriter
-from .private_context import binding_path, bound_pin, external_location, pinned_packet
+from .private_context import binding_path, bound_pin, external_location, frozen_coaching, pinned_packet
 from .provider_ledger import ProviderLedger
 from .provider_routing import RoutedAdapter
 from .receipt_verifier import OPERATOR_ROLE
@@ -211,13 +212,25 @@ def edition_workflows(namespace, context, cycle):
     )) for stage in EDITION_STAGES}
 
 
-def edition_budget_port(ledger, namespace, kind, context, cycle):
+def edition_budget_port(ledger, namespace, kind, context, cycle, *, config=None):
     scope = workflow_identity(namespace, kind, context)
     if ledger.budget.edition_tokens is not None:
         if not cycle or context.operation_id != f"{cycle}-{kind}" or kind not in EDITION_STAGES:
             raise ValueError("The shared token budget requires a live edition and its matching stage operation.")
         ledger = ledger.for_edition(tuple(edition_workflows(namespace, context, cycle).values()))
-    return ledger.scoped(scope)
+    port = ledger.scoped(scope)
+    coaching = frozen_coaching(ledger.path.parent, cycle, scope_of(namespace, context))
+    if coaching:
+        port.role_coaching = coaching["stages"].get(kind, {})
+        grading = config.phoenix_grading if config is not None else None
+        if grading and grading.enabled and digest(grading.model_dump(mode="json")) == coaching["settings"]:
+            from .role_evaluator import grade_completed_work
+
+            port.after_role = partial(
+                grade_completed_work, port, state=ledger.path.parent, config=config.model_dump(mode="json"),
+                scope=coaching["scope"], cycle=cycle, stage=kind,
+            )
+    return port
 
 
 def model_configuration(config):
@@ -394,13 +407,12 @@ class Runtime:
                 verify_edition_budget(db, self.config, admission.context, admission.cycle_id, enroll=True)
         else:
             verify_edition_budget(transaction, self.config, admission.context, admission.cycle_id, enroll=True)
-        if workflow_id is not None:
+        if workflow_id is not None and workflow_id != self.workflow_id(admission):
             if self.config.budget.edition_tokens is None:
                 return self.ledger.scoped(workflow_id)
-            if workflow_id != self.workflow_id(admission):
-                raise ValueError("The scoped workflow does not match the shared edition admission.")
+            raise ValueError("The scoped workflow does not match the shared edition admission.")
         return edition_budget_port(self.ledger, self.config.server.namespace, admission.kind,
-                                   admission.context, admission.cycle_id)
+                                   admission.context, admission.cycle_id, config=self.config)
 
     def workload(self, admission: Admission, workflow_id):
         if admission.private_context:
@@ -475,7 +487,7 @@ class Runtime:
                 already_proposed=lambda scout: opportunity_item(admission, scout).key in seen,
             )
         else:
-            return build_plan_graph(
+            workload = build_plan_graph(
                 writer=PlanWriter(self.content, admission.rights, lambda *_: admission.source.completed()),
                 model_port=model, verifier=review, rubric_ref=admission.rubric,
                 workflow_version=WORKFLOW_VERSION, policy_digest=admission.policy.sha256, tracer=self.scorer,
@@ -490,6 +502,8 @@ class Runtime:
             except (TypeError, ValueError, KeyError):
                 return original_review(state, runtime)
             receipt = envelope.receipt
+            if admission.kind == "plan" and (not receipt.candidate or receipt.candidate.id != REVIEW_PIN):
+                return original_review(state, runtime)
             feedback_rows, updates = [], {}
             ballot = None
             if receipt.candidate and receipt.candidate.id == REVIEW_PIN:
@@ -501,7 +515,10 @@ class Runtime:
                     if ballot.research and ballot.research.run != runtime.workflow_run_id:
                         raise ValueError("The research ballot belongs to a different Knowledge run.")
                     decision, output, updates, feedback_rows = selection(self.content, admission, state, ballot)
-                    parent = admission.prior_edition if admission.kind == "knowledge" else admission.edition.edition
+                    if admission.kind == "plan":
+                        parent = admission.source.edition
+                    else:
+                        parent = admission.prior_edition if admission.kind == "knowledge" else admission.edition.edition
                     if (decision != response["decision"] or receipt.subject != ballot.subject
                             or receipt.parent_edition != parent or receipt.approved_output != output
                             or receipt.continuation_id != runtime.workflow_run_id):
@@ -517,7 +534,7 @@ class Runtime:
             rows = review_items(self.content, admission, state).values() if (
                 admission.kind == "opportunity" or response["decision"] == "reject" or pending_keys
             ) else ()
-            if response["decision"] == "reject":
+            if response["decision"] == "reject" and ballot is None:
                 feedback_rows = [
                     {"kind": "item", "key": item.key, "item_id": item.id, "slot": item.slot,
                      "source": item.source, "fingerprint": item.fingerprint, "selected": False,

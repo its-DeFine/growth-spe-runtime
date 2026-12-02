@@ -277,7 +277,8 @@ class LivePrompts:
         set_texts(low)
 
     def call(self, role, request, **kwargs):
-        payload = dict(request)
+        # Count any frozen coaching when fitting source excerpts or a review to its route.
+        payload = dict(self.port.coached_request(role, request) if isinstance(self.port, StagePort) else request)
         creative = bool(getattr(self.admission, "private_context", None))
         if role == "desk_analyst":
             schema = SPESelection if request["desk"] == "spe" else _DeskReply

@@ -59,8 +59,13 @@ def test_pending_flat_runs_resume_on_current_v2_and_duplicate_delivery_commits_o
     set_run_env(tmp_path)
     old = tmp_path / "73bde03"
     old.mkdir()
-    archive = subprocess.check_output(["git", "archive", "73bde03"], cwd=CLONE)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+    commit = "73bde03cd712c8da75d748e57fc9b89bf5b66552"
+    archive = os.environ.get("SPE_AB_BASELINE_ARCHIVE")
+    baseline = Path(archive).read_bytes() if archive else subprocess.check_output(
+        ["git", "archive", commit], cwd=CLONE
+    )
+    with tarfile.open(fileobj=io.BytesIO(baseline)) as stream:
+        assert stream.pax_headers.get("comment") == commit
         stream.extractall(old, filter="data")
     env_vars = {**os.environ, "PYTHONPATH": os.pathsep.join((str(old / "src"), str(SHARED)))}
     queue = "b2-old-pending"

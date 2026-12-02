@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Condition
 
 import pytest
-from conftest import CLONE, LAB, SHARED
+from conftest import CLONE, LAB, SHARED, TEMPORAL
 
 if not LAB:
     pytest.skip("shared Temporal lab assets are not installed", allow_module_level=True)
@@ -299,6 +299,7 @@ def test_qualified_cycle_recovers_persisted_reply_and_approval_then_writes_combi
         async with local_server(tmp_path) as env:
             address = env.client.service_client.config.target_host
             child_env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1",
+                         "SPE_AB_SHARED": str(SHARED), "SPE_AB_TEMPORAL": str(TEMPORAL),
                          "PYTHONPATH": os.pathsep.join(map(str, (CLONE / "src", CLONE, SHARED)))}
 
             def worker(name, fault="none"):

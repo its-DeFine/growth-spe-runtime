@@ -9,7 +9,13 @@ from pathlib import Path
 
 from ..contracts import canonical, digest, instant
 from ..source_catalog import SOURCES
-from .private_context import IncompleteContext, pinned_packet, reasoning_fields
+from .private_context import (
+    IncompleteContext,
+    coaching_fields,
+    frozen_coaching,
+    pinned_packet,
+    reasoning_fields,
+)
 from .provider_routing import RoutedAdapter, prompt_for
 from .public_search import _eligible_url
 from .qualified_worker import (
@@ -141,13 +147,14 @@ def _shared(notebook, cycle):
     return ratings + [{"topic": r.get("review_topic"), "text": r["text"]} for r in updates]
 
 
-def _request(cycle, as_of, rows, feedback, route, *, shown=None, working_context=(), private_context=None):
+def _request(cycle, as_of, rows, feedback, route, *, shown=None, working_context=(), private_context=None, grades=()):
     base = {
         "task": "select_world_research",
         "cycle": cycle,
         "as_of": as_of,
         "shared_relevance_feedback_as_data": feedback,
         **working_note_guidance(working_context), **reasoning_fields(private_context),
+        **coaching_fields(grades),
         "instructions": (
             "Select one or two distinct, current findings per category when supported. Return fewer or none "
             "if the sources do not support a finding. Choose substantive research results, competitor product "
@@ -296,6 +303,7 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
         shown = _shown(state, cycle, scope)
         rows = world_candidates(state, cycle, scope, snapshots, selection, shown=shown)
         notebook = Notebook(state, scope)
+        coaching = frozen_coaching(state, cycle, scope).get("stages", {}).get("knowledge", {})
         request = _request(
             cycle,
             context.cutoff.date().isoformat(),
@@ -303,6 +311,7 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
             _shared(notebook, cycle),
             config.models.route("desk_analyst", "primary"),
             shown=shown, working_context=notebook.working_context(),
+            grades=coaching.get("desk_analyst", ()),
             private_context=(pinned_packet(edition_content(state), current["private_context"])
                              if "private_context" in current else None),
         )
@@ -314,7 +323,7 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
         )
         with closing(journal.connect()) as db, db:
             verify_edition_budget(db, config, context, cycle, enroll=True)
-        port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle)
+        port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle, config=config)
         output = port.call(
             "desk_analyst", request, call_id=f"{digest(cycle)}:world_research", slot="primary"
         ).output

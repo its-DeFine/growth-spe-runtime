@@ -64,6 +64,7 @@ src/spe_runtime/v2/opportunity_levers.py
 src/spe_runtime/v2/opportunity_scouts.py
 src/spe_runtime/v2/opportunity_triage.py
 src/spe_runtime/v2/owner_review.py
+src/spe_runtime/v2/phoenix_grading.py
 src/spe_runtime/v2/plan_graph.py
 src/spe_runtime/v2/plan_loop.py
 src/spe_runtime/v2/plan_outbox.py
@@ -83,6 +84,7 @@ src/spe_runtime/v2/review_continue.py
 src/spe_runtime/v2/review_form.py
 src/spe_runtime/v2/review_nodes.py
 src/spe_runtime/v2/review_rubrics.py
+src/spe_runtime/v2/role_evaluator.py
 src/spe_runtime/v2/routes.py
 src/spe_runtime/v2/run_report.py
 src/spe_runtime/v2/run_scoring.py

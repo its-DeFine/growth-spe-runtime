@@ -136,11 +136,17 @@ def test_review_and_saved_report_show_the_same_wallet_budget(book):
     assert 'Available to claim' not in legacy_form
 
 
-def test_artifact_plan_shows_the_pinned_plan_and_decides_the_whole_plan(book):
+def test_artifact_plan_has_one_choice_per_recommendation_and_research_brief(book):
     ref = book.subject.model_dump()
     draft = PlanDraft.model_validate_json(json.dumps({
         'schema': 'spe.plan.v1', 'dated_at': '2026-12-01T00:00:00Z', 'world_digest': 'c' * 64,
-        'goal_id': 'verify', 'unknown_slots': 0, 'rejected_count': 0, 'research': [], 'limits': [],
+        'goal_id': 'verify', 'unknown_slots': 0, 'rejected_count': 0, 'limits': [],
+        'research': [{'schema': 'spe.gap.v1', 'pin': ref, 'candidate': {**ref, 'id': 'fixture-brief'},
+                      'edition': ref, 'affected_claim': ref, 'discriminator': 'conditional_research',
+                      'research_lead_id': ref['sha256'], 'requested_scope': 'Can this fixture save time?',
+                      'knowledge_request': 'Time the private fixture.', 'assigned_desks': ['fixture'],
+                      'answer': None, 'review': None, 'status': 'open', 'resume_condition': 'A measured result.',
+                      'revisit_trigger': 'Stop after the fixture.', 'expires': '2026-12-04T00:00:00Z'}],
         'rejection_reasons': [], 'operator_fact_refs': [], 'decision_line': [{'idea_id': ref['id']}],
         'ideas': [{'idea': ref, 'goal_id': 'verify', 'reasons': [ref], 'against_reasons': [],
                    'cost': '0', 'budget': '5', 'currency': 'USD', 'owner': 'reviewer', 'stop_rule': 'after one check',
@@ -150,19 +156,29 @@ def test_artifact_plan_shows_the_pinned_plan_and_decides_the_whole_plan(book):
     book.admission.kind = 'plan'
     book.subject = book.runtime.content.put('plan', draft)
     book.plan = book.runtime.content.get(book.subject, PlanDraft)
-    book.items = {}
+    book.state = {'artifact': SimpleNamespace(pin=book.subject), 'draft': draft}
+    book.draft_fields.clear()
+    book.items = review_form.review_items(book.runtime.content, book.admission, book.state)
     with serve(book) as client:
         html = client.get('').raise_for_status().text
         assert all(value in html for value in ('Finish review', 'Reject plan', 'Read &lt;release&gt;',
                                                'after one check', '0 USD', 'public-release', '2026-12-04'))
-        assert 'no new or changed items' not in html and 'Accept all' not in html
-        assert client.post('submit', data={'draft': book.subject.sha256, 'action': 'advance', 'keep-0': 'yes'}).status_code == 400
-        book.record.assert_not_awaited()
-        for action, decision, output in [('advance', 'approve', book.subject), ('reject', 'reject', None)]:
-            result = client.post('submit', data={'draft': book.subject.sha256, 'action': action})
-            assert 'Decision recorded' in result.raise_for_status().text
-            book.record.assert_awaited_with(decision, None, output)
+        assert html.count('<select name="keep-') == html.count('<textarea name="note-') == 2
+        assert 'Time the private fixture.' in html and 'Accept all' in html and 'Accept none' in html
+        data = {'draft': book.subject.sha256, 'keep-0': 'pending', 'keep-1': 'pending',
+                'note-0': '', 'note-1': 'Revisit the timing.'}
+        for action, vote in [('all', 'yes'), ('none', 'no')]:
+            response = client.post('submit', data={**data, 'action': action}).raise_for_status().text
+            assert response.count(f'value="{vote}" selected') == 2 and 'Revisit the timing.' in response
+        for incomplete in ({'draft': book.subject.sha256}, data):
+            assert client.post('submit', data={**incomplete, 'action': 'advance'}).status_code == 400
         book.submit.assert_not_awaited()
+        client.post('submit', data={**data, 'action': 'advance', 'keep-0': 'yes'}).raise_for_status()
+        choices, = book.submit.await_args.args
+        assert [choice.selected for choice in choices.values()] == [True, None]
+        assert list(choices.values())[1].comment == 'Revisit the timing.'
+        client.post('submit', data={'draft': book.subject.sha256, 'action': 'reject'}).raise_for_status()
+        book.record.assert_awaited_once_with('reject', None, None)
 
 
 def test_artifact_link_only_clears_its_own_descriptor(book):
@@ -398,6 +414,11 @@ def exercise_guest_gate(template, pending, monkeypatch, action="advance"):
             form = client.get("").raise_for_status().text
             route = re.search(r'action="([0-9a-f]{64}/submit)"', form)[1]
             data = {"action": action, "draft": pending["subject"]["sha256"]}
+            if pending["binding"]["kind"] == "plan" and action == "advance":
+                fields = re.findall(r'<select name="keep-(\d+)"', form)
+                assert fields and "Only Yes items enter the plan" in form
+                for n in fields:
+                    data.update({f"keep-{n}": "yes", f"note-{n}": "Checked this fixture item."})
             assert client.post(route, data=data, headers={"Origin": "https://other.example"}).status_code == 403
             assert client.post("0" * 64 + "/submit", data=data).status_code == 409
             packet = client.post(route, data=data, headers={"Accept": "application/json"}).raise_for_status().json()
@@ -414,10 +435,19 @@ def exercise_guest_gate(template, pending, monkeypatch, action="advance"):
                           headers={"Origin": mac.origin}, timeout=30) as client:
             form = client.get("").raise_for_status().text
             resume = re.search(r'action="([0-9a-f]{64}/prepared)"', form)[1]
-            confirm = client.post(resume).raise_for_status()
+            assert "Confirm on your owner device" in client.post(resume).raise_for_status().text
+            submit = re.search(r'action="([0-9a-f]{64}/submit)"', form)[1]
+            confirm = client.post(submit, data=data).raise_for_status()
             assert "Confirm on your owner device" in confirm.text and pending["run"] in confirm.text
             assert pending["subject"]["sha256"] in confirm.text
+            is_plan = pending["binding"]["kind"] == "plan"
+            if is_plan and action == "advance":
+                assert "Checked this fixture item." in confirm.text and "You selected" in confirm.text
             sign = urljoin(str(confirm.url), re.search(r'action="(\.\./confirm/[\w-]+)"', confirm.text)[1])
             assert client.post(sign, headers={"Origin": "https://other.example"}).status_code == 403
-            assert "Decision recorded" in client.post(sign).raise_for_status().text
+            accepted = client.post(sign).raise_for_status().text
+            if is_plan:
+                assert "Cycle complete" in accepted or "Final Plan review complete" in accepted
+            else:
+                assert "Decision recorded" in accepted
             assert client.post(sign).status_code == 409

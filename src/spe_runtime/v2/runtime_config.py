@@ -1,8 +1,10 @@
 """Operator-owned qualification settings; secrets are resolved only by reference."""
 
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -16,6 +18,7 @@ from .provider_ledger import Budget
 from .provider_routing import EnvRef, ModelRouting, environment
 from .receipt_verifier import FINAL_REVIEWER_ROLE, ReceiptVerifier
 from .review_authority import IssuerRegistry, RevocationSnapshot, _b64url
+from .role_evaluator import RoleCalibration
 from .run_report import safe_url
 from .trace_export import TraceExportConfig
 
@@ -139,7 +142,37 @@ class ReviewSigner(Closed):
     sign_with: Annotated[tuple[str, ...], Field(min_length=1)]
 
 
+class PhoenixGrading(Closed):
+    enabled: bool = False
+    endpoint: str | None = None
+    project: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,95}$")] | None = None
+    content: Literal["review_text"] | None = None
+    grader: Literal["human", "agent"] = "agent"
+    api_key_ref: EnvRef | None = None
+    calibration: RoleCalibration | None = None
+
+    @model_validator(mode="after")
+    def private_endpoint(self):
+        if not self.enabled:
+            return self
+        if not self.endpoint or not self.project or self.content != "review_text":
+            raise ValueError("Enable review text on an explicitly named private Phoenix project.")
+        url = urlsplit(self.endpoint)
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or
+                url.query or url.fragment or url.path not in ("", "/") or self.project == "default"):
+            raise ValueError("Select a private Phoenix endpoint and a named project.")
+        if url.scheme == "http":
+            try:
+                local = ip_address(url.hostname).is_loopback
+            except ValueError:
+                local = url.hostname in {"localhost", "phoenix"}
+            if not local:
+                raise ValueError("Use HTTPS for a remote Phoenix endpoint.")
+        return self
+
+
 class RuntimeConfig(Closed):
+    phoenix_grading: PhoenixGrading | None = Field(default=None, exclude_if=lambda value: value is None)
     private_context_file: str | None = Field(default=None, exclude_if=lambda value: value is None)
     source_catalog: Literal["livepeer-7", "ecosystem-25", "gpu-market-v1"] = "livepeer-7"
     review_signer: ReviewSigner | None = None

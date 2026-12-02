@@ -148,6 +148,8 @@ def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=D
         "inventory_digest": digest([row["citation_id"] for row in candidates]),
         "reply_format": {"rows": [["integer index", "use|context|skip", "one public desk", "short reason"]]},
     }
+    if isinstance(port, StagePort):
+        base = port.coached_request("desk_analyst", base)
     rows = []
     # Reserve about 64 output tokens per compact row, with space for the JSON envelope.
     batch_size = max(1, (output_tokens - 32) // 64)

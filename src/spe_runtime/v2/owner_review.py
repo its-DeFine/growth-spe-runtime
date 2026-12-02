@@ -11,13 +11,13 @@ from pathlib import Path
 
 from ..contracts import digest
 from .factbook_form import FormHandler, FormServer, page
-from .guest_review import LIMIT, ROUTE
+from .guest_review import LIMIT, PLAN_OUTCOMES, ROUTE
 from .item_review import ItemReview
 from .live_review import sign_review
 from .receipt_verifier import ConsumptionLedger, check_human_decision
 from .review_authority import SignedReviewReceipt
 from .review_continue import config_at
-from .review_form import MACOS_OPEN, ReviewHandler, require_artifact_signer
+from .review_form import MACOS_OPEN, ReviewHandler, choice_count, require_artifact_signer
 
 
 def request_guest(command, method, route, data=None):
@@ -60,9 +60,20 @@ def confirmation(packet, config, challenge):
     unsigned, ballot, _, _ = check_packet(packet, config)
     r = unsigned.receipt
     rows = []
+    plan_summary = ""
     if ballot:
         for name, choice in ballot.choices.items():
+            if unsigned.binding.kind == "plan":
+                kind, _, item = name.partition(":")
+                candidate, _, stamp = item.rpartition(":")
+                if kind in ("research", "idea") and candidate and re.fullmatch(r"[a-f0-9]{64}", stamp):
+                    label = "Research brief" if kind == "research" else "Recommendation"
+                    name = f"{label} · {candidate} ({stamp[:8]})"
             rows.append((name, choice.selected, choice.comment))
+        if unsigned.binding.kind == "plan":
+            plan_summary = ("<p>You selected " + choice_count(ballot.choices.values(), "plan item")
+                            + ". Signing records your final choices. Running a test or spending money "
+                              "requires separate approval.</p>")
         if ballot.research:
             rows.extend((row.statement, row.selected, row.comment) for row in ballot.research.rows)
     labels = {True: "Yes", False: "No", None: "Pending"}
@@ -70,7 +81,7 @@ def confirmation(packet, config, challenge):
                       for name, vote, note in rows)
     verb = {"approve": "Approve", "change": "Accept the selected changes", "reject": "Reject"}[packet["decision"]]
     return page("Confirm on your owner device",
-                f"<p>{verb} · {escape(unsigned.binding.kind)}</p><p>Run <code>{escape(r.continuation_id)}</code></p>"
+                f"<p>{verb} · {escape(unsigned.binding.kind)}</p>{plan_summary}<p>Run <code>{escape(r.continuation_id)}</code></p>"
                 f"<p>Draft <code>{escape(r.subject.sha256)}</code></p>"
                 + (f"<details open><summary>Selected items and comments</summary><ul>{choices}</ul></details>"
                    if rows else "<p>This decision covers the whole draft.</p>")
@@ -128,7 +139,7 @@ class OwnerHandler(FormHandler):
             if int(self.headers.get("Content-Length", "0")) != 0:
                 raise ValueError("The confirmation cannot change a prepared decision.")
             packet = current[1]
-            unsigned, _, verifier, command = check_packet(packet, self.server.config)
+            unsigned, ballot, verifier, command = check_packet(packet, self.server.config)
             # Recontact the guest before invoking the signer. The guest checks the gate again on receipt.
             ready = request_guest(self.server.command, "POST", packet["gate"] + "/prepared")
             if (ready["status"] != 200 or ready["type"] != "application/json"
@@ -138,10 +149,20 @@ class OwnerHandler(FormHandler):
             signed = sign_review(unsigned, verifier, command)
             reply = request_guest(self.server.command, "POST", packet["gate"] + "/signed",
                                   {"envelope": signed.model_dump_json(by_alias=True)})
-            if (reply["status"] != 200 or reply["type"] != "application/json"
-                    or json.loads(reply["body"]) != {"accepted": True, "run": signed.receipt.continuation_id,
-                                                     "receipt_id": signed.receipt_id}):
+            if reply["status"] != 200 or reply["type"] != "application/json":
                 raise ValueError("The guest has not confirmed acceptance of the decision.")
+            accepted = json.loads(reply["body"])
+            outcome = accepted.pop("cycle_outcome", None) if signed.binding.kind == "plan" and isinstance(accepted, dict) else None
+            if accepted != {"accepted": True, "run": signed.receipt.continuation_id, "receipt_id": signed.receipt_id}:
+                raise ValueError("The guest has not confirmed acceptance of the decision.")
+            if signed.binding.kind == "plan":
+                complete = outcome in PLAN_OUTCOMES and (outcome == "plan: rejected") == (packet["decision"] == "reject")
+                message = PLAN_OUTCOMES[outcome] if complete else "The workflow accepted your final Plan decision."
+                if ballot and ballot.choices:
+                    message += " You selected " + choice_count(ballot.choices.values(), "plan item") + "."
+                self.show(page("Cycle complete" if complete else "Final Plan review complete",
+                               f'<p>{message}</p><p><a href="../">View cycle status</a></p>'))
+                return
             self.show(page("Decision recorded", '<p>The workflow accepted your signed decision.</p>'
                            '<p><a href="../">Open the current review</a></p>'))
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):

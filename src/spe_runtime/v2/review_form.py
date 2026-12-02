@@ -93,7 +93,8 @@ async def confirm_result(handle, stage, receipt_id, output, decision=None):
                 return
         elif stage == "plan":
             row = values.get("owner_plan")
-            if values.get("decision") == "approve" and row and row.payload_sha256 == output.sha256:
+            if (decision in ("approve", "change") and values.get("decision") == decision and output and row
+                    and values.get("approved_digest") == row.payload_sha256 == output.sha256):
                 return
         elif values.get("committed_digest") == output.sha256:
             return
@@ -128,13 +129,12 @@ class PendingReview:
                 or gate.payload["binding"] != self.pending["binding"]):
             raise ValueError("This stage is no longer waiting for this decision.")
         self.state = decode(await handle.query(SPEWorkflow.state, rpc_timeout=timedelta(seconds=5)))
-        self.subject = (self.state["artifact"].pin if self.admission.kind == "plan"
-                        else review_subject(self.admission, self.state))
+        self.subject = review_subject(self.admission, self.state)
         if (self.subject.model_dump() != self.pending["subject"]
                 or self.subject.sha256 != gate.payload["binding"]["artifact_digest"]):
             raise ValueError("The waiting draft differs from the report.")
         self.gate = gate
-        self.items = {} if self.admission.kind == "plan" else review_items(self.runtime.content, self.admission, self.state)
+        self.items = review_items(self.runtime.content, self.admission, self.state)
         if self.artifact_click and self.admission.kind == "plan":
             self.plan = self.runtime.content.get(self.subject, PlanDraft)
         return self
@@ -171,6 +171,8 @@ class PendingReview:
         decision, output, _, _ = selection(content, self.admission, self.state, ballot)
         candidate = content.put(REVIEW_PIN, ballot)
         await self.record(decision, candidate, output)
+        if self.artifact_click and self.admission.kind == "plan":
+            return "Final Plan review complete. You selected " + choice_count(ballot.choices.values(), "plan item") + "."
         if self.artifact_click and self.admission.kind == "knowledge":
             sentences = []
             if ballot.research:
@@ -392,7 +394,13 @@ def review_page(book, data=None, error="", notice=""):
         parts.append(sharing)
         parts.append("<h2>Source evidence for the fact book</h2>"
                      "<p>Choose Yes to accept a fact, No to decline it, or Pending to leave it for later.</p>")
-    elif stage != "plan":
+    elif stage == "plan":
+        parts.append("<p>Choose Yes to include an item in your final private plan, No to decline it, or Pending "
+                     "to leave it undecided. You can add feedback to each choice. Only Yes items enter the plan.</p>")
+        if book.plan.research:
+            parts.append("<p>Approving a research brief records the proposed test for further review. "
+                         "Outreach, spending, publishing, assignment and running the test require separate approval.</p>")
+    else:
         parts.append("<p>Choose Yes to accept an item, No to decline it, or Pending to review it later. "
                      "Only Yes items pass to the next stage. You can add feedback to any item.</p>")
     if stage == "opportunity":
@@ -459,7 +467,7 @@ def review_page(book, data=None, error="", notice=""):
             + buttons.get(f"note-{n}", "") + '</fieldset>'
         )
     if book.artifact_click and stage == "plan":
-        parts.append(plan_details(book.plan))
+        parts.append("<details><summary>Original draft details</summary>" + plan_details(book.plan) + "</details>")
     elif not book.items and book.research is None:
         parts.append("<p>There are no new or changed items in this draft.</p>")
     if book.artifact_click:
@@ -479,8 +487,8 @@ def review_page(book, data=None, error="", notice=""):
             "knowledge": "Continue signs your fact-book decisions and your desk-proposal choices together.",
             "opportunity": "Continue to Plan with the opportunities you accepted. "
                            "The cycle ends if there are no actionable opportunities.",
-            "plan": "Finish review approves this whole private plan. Approval records the plan without funding "
-                    "or carrying out its actions.",
+            "plan": "Finish review signs your item choices and feedback. With no Yes items, the cycle closes "
+                    "without an approved plan.",
         }
         if book.research is not None and book.research.articles is not None:
             meaning["knowledge"] = "Continue signs your fact-book decisions and research choices together."
@@ -613,18 +621,16 @@ class ReviewHandler(FormHandler):
                     self.show(review_page(book, data, notice="Shared for future source selection. Your review is still open."))
                     return
                 research = read_research(book, remaining)
-            if action in ("all", "none") and book.admission.kind != "plan":
+            if action in ("all", "none") and (book.admission.kind != "plan" or book.items):
                 for n in range(len(book.items)):
                     data[f"keep-{n}"] = "yes" if action == "all" else "no"
                 self.show(review_page(book, data))
                 return
-            if book.artifact_click and (action == "reject" or (book.admission.kind == "plan" and action == "advance")):
+            if book.artifact_click and action == "reject":
                 if set(data) != {"draft"}:
                     raise ValueError("This whole-stage decision contains unexpected fields.")
-                decision = "reject" if action == "reject" else "approve"
-                output = book.subject if decision == "approve" else None
-                asyncio.run(book.record(decision, None, output))
-                message = f"Recorded {decision} for {book.admission.kind.title()}."
+                asyncio.run(book.record("reject", None, None))
+                message = f"Recorded reject for {book.admission.kind.title()}."
             elif action == ("advance" if book.artifact_click else "sign"):
                 decided = research and any(r.selected is not None for r in research.rows)
                 choices = read_choices(book, remaining, research_decided=decided)

@@ -818,3 +818,250 @@ def test_large_opportunity_reviewer_preserves_the_exact_draft_at_the_hard_bound(
     with pytest.raises(CostGateClosed, match="input_above_configured_bound"):
         dispatch(1000, "still-too-large")
     assert not captured
+
+
+@pytest.mark.parametrize(
+    "votes",
+    [
+        (True, False, None),
+        (False, True, False),
+        (True, True, True),
+        (False, False, False),
+        (None, False, None),
+        (None, None, None),
+        None,
+        "wrong-output",
+    ],
+)
+def test_signed_plan_items_reach_only_their_selected_private_output(knowledge_gate, authority, votes):
+    from decimal import Decimal
+
+    from spe_runtime.v2.contracts import Gap
+    from spe_runtime.v2.interfaces import PlanArtifact, PlanDraft, PlanIdea, ReviewerInput
+    from spe_runtime.v2.live_cycle import completed_plan_outcome
+    from spe_runtime.v2.native_state import encode
+    from spe_runtime.v2.native_worker import ActivityWorker
+    from spe_runtime.v2.native_workflow import StepInput
+    from spe_runtime.v2.qualified_worker import PlanAdmission, PlanSource
+    from spe_runtime.v2.run_report import stage_snapshot
+    from spe_runtime.v2.standalone_loop import PlanNotApproved, ReviewedPlans, record_plan_approval
+
+    app, knowledge, values, _, _ = knowledge_gate
+    now, signer, _ = authority
+    edition = values["artifact"].pin
+    source = PlanSource(
+        cycle_id=knowledge.cycle_id,
+        input_digest=edition.sha256,
+        edition=edition,
+        charter_ref=edition,
+        ideas={},
+        criteria={},
+        cases=(),
+        case_bodies={},
+        gaps=(),
+        recommendation_evidence={},
+    )
+    manifest = PlanAdmission(
+        kind="plan",
+        context=knowledge.context,
+        policy=knowledge.policy,
+        rights=knowledge.rights,
+        rubric=knowledge.rubric,
+        source=source,
+        cycle_id=knowledge.cycle_id,
+    )
+    ref = edition.model_copy(update={"id": "prototype"})
+    idea = PlanIdea(
+        idea=ref,
+        goal_id="learn",
+        reasons=(ref,),
+        against_reasons=(),
+        cost=Decimal(0),
+        budget=Decimal(7),
+        currency="USD",
+        owner="team",
+        stop_rule="Stop after one check",
+        actions=(
+            dict(
+                order=1,
+                action="Read the specification",
+                evidence_refs=(ref,),
+                measure="pages",
+                target=Decimal(1),
+                due_at=now,
+            ),
+            dict(
+                order=2,
+                action="Compare the finding",
+                evidence_refs=(ref,),
+                measure="comparisons",
+                target=Decimal(1),
+                due_at=now,
+            ),
+        ),
+    )
+
+    def question(name):
+        return Gap(
+            schema="spe.gap.v1",
+            pin=ref.model_copy(update={"sha256": digest(name)}),
+            candidate=ref,
+            edition=edition,
+            affected_claim=ref,
+            discriminator="evidence",
+            requested_scope=name,
+            knowledge_request="Read the records for " + name,
+            assigned_desks=["world"],
+            answer=None,
+            review=None,
+            status="open",
+            resume_condition="A cited finding",
+            revisit_trigger="End after review",
+            expires=now,
+        )
+
+    gaps = (question("metals"), question("ceramics"))
+    draft = PlanDraft(
+        schema="spe.plan.v1",
+        dated_at=now,
+        world_digest=edition.sha256,
+        goal_id="learn",
+        unknown_slots=2,
+        ideas=(idea,),
+        decision_line=({"idea_id": "prototype"},),
+        research=gaps,
+        rejected_count=0,
+        rejection_reasons=(),
+        limits=("No outreach",),
+        operator_fact_refs=(ref,),
+    )
+    original = app.content.put("plan", draft)
+    artifact = PlanArtifact.model_validate(
+        {
+            **values["artifact"].model_dump(by_alias=True),
+            "kind": "plan",
+            "pin": original,
+            "output": values["artifact"].output.model_copy(
+                update={"pin": original, "private_path": original.sha256}
+            ),
+        },
+        strict=False,
+    )
+    state = {
+        **manifest.state(),
+        "draft": draft,
+        "artifact": artifact,
+        "research": gaps,
+        "review_input": ReviewerInput(
+            artifact_digest=original.sha256, rubric_ref=knowledge.rubric, evidence_refs=(ref,)
+        ),
+        "reviewer_result": ReviewerResult(outcome=ReviewerOutcome.PASS, findings=()),
+    }
+    config_path = app.root / "active.json"
+    config = json.loads(config_path.read_bytes())
+    key = admit(app.root, config, {}, manifest)
+    config_path.write_text(json.dumps({**config, "admissions": [key]}))
+    wf = app.workflow_id(manifest)
+    ctx = ActivityContext(manifest.context, wf, "fixture-plan-run", "final_review")
+    graph = app.workload(manifest, wf)
+    state.update(graph.steps["prepare_review"](state, ctx))
+    pending = {
+        "workflow": wf,
+        "run": ctx.workflow_run_id,
+        "admission": key,
+        "subject": original.model_dump(),
+        **state["interrupt_payload"].model_dump(mode="json"),
+    }
+    candidate = None
+    wrong_output = votes == "wrong-output"
+    if wrong_output:
+        votes = (True, False, False)
+    if votes is None:  # A whole-plan receipt from before item voting still resolves.
+        decision, output = "approve", original
+    else:
+        items = review_items(app.content, manifest, state)
+        assert len(items) == 3 and len(set(items)) == 3
+        choices = {
+            ident: Choice(selected=vote, comment=f"Note {i}")
+            for i, (ident, vote) in enumerate(zip(items, votes, strict=True))
+        }
+        ballot = ItemReview(subject=original, choices=choices)
+        if all(vote is None for vote in votes):
+            with pytest.raises(ValueError, match="Choose Yes or No"):
+                selection(app.content, manifest, state, ballot)
+            return
+        decision, output, _, _ = selection(app.content, manifest, state, ballot)
+        candidate = app.content.put(REVIEW_PIN, ballot)
+    if wrong_output:
+        output = output.model_copy(update={"sha256": digest("unrelated-draft")})
+    unsigned, _ = unsigned_review(
+        config_path,
+        pending,
+        "test-issuer",
+        "test-public-key",
+        decision,
+        candidate=candidate,
+        approved_output=output,
+    )
+    sig = base64.urlsafe_b64encode(signer.sign(signed_message(unsigned))).decode().rstrip("=")
+    signed = unsigned.model_copy(update={"signature": sig})
+    response = {"decision": decision, "envelope": signed.model_dump_json(by_alias=True)}
+    native = ActivityWorker(app.journal, {key: graph})
+
+    def invoke(name, context):
+        return native.execute(StepInput(key, "plan", name, encode(state), None), context)
+
+    with closing(app.journal.connect()) as db, db:
+        token = app.journal.current.set(db)
+        try:
+            state.update(invoke("final_review", replace(ctx, response=response)))
+            if wrong_output:
+                assert state["decision"] is None and state["refusals"][-1] == ("selection_mismatch",)
+                assert not app.journal.receipt_ledger(wf + "/review").records()
+                assert state["artifact"].pin == original and state["draft"] == draft
+                return
+            assert state["decision"] == decision
+            state.update(invoke(FINAL_REVIEW_TARGETS[state["decision"]], ctx))
+        finally:
+            app.journal.current.reset(token)
+        saved = [json.loads(row[0]) for row in db.execute("SELECT body FROM review_history WHERE stage='plan'")]
+    assert app.content.get(original, PlanDraft) == draft
+    if votes:
+        assert {r["item_id"]: (r["selected"], r["note"]) for r in saved} == {
+            k: (v.selected, v.comment) for k, v in choices.items()
+        }
+    report = stage_snapshot("plan", state, app.content)
+    if votes:
+        assert {r["item_id"]: (r["selected"], r["note"]) for r in report["plan_choices"]} == {
+            k: (v.selected, v.comment) for k, v in choices.items()
+        }
+    if votes and not any(votes):
+        assert decision == "reject" and output is state["approved_digest"] is state["owner_plan"] is None
+        assert state["draft"] is None and not report["plans"] and not report["gaps"]
+        with pytest.raises(PlanNotApproved):
+            record_plan_approval(app.content, state)
+        return
+    assert (
+        output == state["artifact"].pin
+        and output.sha256 == state["approved_digest"] == state["owner_plan"].payload_sha256
+    )
+    approved = app.content.get(output, PlanDraft)
+    assert approved == state["draft"] and approved.research == state["research"]
+    plan_approval = record_plan_approval(app.content, state)
+    lookup = ReviewedPlans(
+        app.content, lambda: (plan_approval,), app.journal.receipt_ledger(wf + "/review").records
+    )
+    assert lookup(output.sha256) == approved
+    keep = votes or (True, True, True)
+    assert approved.ideas == ((idea,) if keep[0] else ())
+    assert approved.research == tuple(g for g, selected in zip(gaps, keep[1:], strict=True) if selected)
+    assert len(approved.decision_line) == len(approved.ideas) == len(report["plans"])
+    assert approved.limits == draft.limits and approved.operator_fact_refs == draft.operator_fact_refs
+    upstream = {stage: {"phase": "completed", "decision": "approve"} for stage in ("knowledge", "opportunity")}
+    assert completed_plan_outcome(state, {**upstream, "plan": {"phase": "completed", **report}}) == (
+        "approved" if approved.ideas else "approved research plan"
+    )
+    if output != original:
+        assert decision == "change" and state["artifact"].supersedes == original
+        with pytest.raises(PlanNotApproved):
+            lookup(original.sha256)

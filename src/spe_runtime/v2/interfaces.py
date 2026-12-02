@@ -275,10 +275,13 @@ class PlanDraft(Closed):
     rejection_reasons: tuple[ID, ...]
     limits: tuple[ID, ...]
     operator_fact_refs: tuple[Pin, ...]
+    selected_from: Pin | None = Field(default=None, exclude_if=is_none)
 
     @model_validator(mode="after")
     def _decision_matches_recommendations(self) -> PlanDraft:
-        if self.goal_id is None and (self.ideas or not any(g.discriminator == "conditional_research" for g in self.research)):
+        selected_research = self.selected_from is not None and self.selected_from.id == "plan" and bool(self.research)
+        if self.goal_id is None and (self.ideas or not (
+                selected_research or any(g.discriminator == "conditional_research" for g in self.research))):
             raise ValueError("Only a conditional research plan can omit a charter goal")
         ids = tuple(idea.idea.id for idea in self.ideas)
         if tuple(line.idea_id for line in self.decision_line) != ids or len(set(ids)) != len(ids):

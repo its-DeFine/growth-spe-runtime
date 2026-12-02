@@ -8,8 +8,10 @@ from ..contracts import digest
 from .execution import ActivityContext as Runtime, Workload
 from .contracts import Context, Hash
 from .interfaces import OutboxUpdate, OwnerPlanRow, PlanArtifact, PlanState, ReviewerInput
+from .item_review import REVIEW_PIN
 from .model_port import MeteredCallPort
 from .receipt_verifier import ReceiptVerifier
+from .review_authority import SignedReviewReceipt
 from .review_nodes import (
     FINAL_REVIEW_TARGETS,
     final_review,
@@ -30,12 +32,26 @@ class PlanReviewState(PlanState):
     proposable: bool
 
 
+def selected_plan_approved(state):
+    draft, artifact = state.get("draft"), state.get("artifact")
+    if (state.get("decision") != FinalReviewOutcome.CHANGE or not draft or not artifact
+            or not draft.selected_from or draft.selected_from != artifact.supersedes):
+        return False
+    envelope = SignedReviewReceipt.model_validate_json(state["receipt_envelope"])
+    receipt = envelope.receipt
+    return (envelope.binding.kind == "plan" and envelope.receipt_id == state.get("receipt_id")
+            and receipt.decision == "supersede" and receipt.subject == draft.selected_from
+            and envelope.binding.artifact_digest == receipt.subject.sha256 and receipt.candidate is not None
+            and receipt.candidate.id == REVIEW_PIN and receipt.approved_output == artifact.pin
+            and state.get("approved_digest") == artifact.pin.sha256)
+
+
 def write_owner_plan(state: PlanState, *, context: Context) -> OutboxUpdate:
     """Project a verified approval to one deterministic row, not an external write."""
     artifact = state.get("artifact")
     approved = state.get("approved_digest")
     if (
-        state.get("decision") != FinalReviewOutcome.APPROVE
+        (state.get("decision") != FinalReviewOutcome.APPROVE and not selected_plan_approved(state))
         or not state.get("receipt_id")
         or artifact is None
         or approved != artifact.pin.sha256
@@ -137,6 +153,9 @@ def plan_review_steps(
         )
         return write_owner_plan(state, context=scope)
 
+    def changed(state: PlanState, runtime: Runtime) -> OutboxUpdate:
+        return enqueue(state, runtime) if selected_plan_approved(state) else {"owner_plan": None}
+
     def no_row(state: PlanState) -> OutboxUpdate:
         return {"owner_plan": None}
 
@@ -146,5 +165,5 @@ def plan_review_steps(
         "final_review": review,
         FINAL_REVIEW_TARGETS[FinalReviewOutcome.APPROVE]: enqueue,
         FINAL_REVIEW_TARGETS[FinalReviewOutcome.REJECT]: no_row,
-        FINAL_REVIEW_TARGETS[FinalReviewOutcome.CHANGE]: no_row,
+        FINAL_REVIEW_TARGETS[FinalReviewOutcome.CHANGE]: changed,
     }

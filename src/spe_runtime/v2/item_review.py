@@ -8,9 +8,9 @@ from json import dumps, loads
 from pydantic import Field, field_validator, model_validator
 
 from ..contracts import canonical, digest
-from .contracts import ID, Closed, Hash, Pin, is_none
+from .contracts import ID, ID_MAX, Closed, Hash, Pin, is_none
 from .execution import Replace
-from .interfaces import ProposedFact
+from .interfaces import PlanDraft, PlanIdea, ProposedFact
 from .knowledge_edition import (
     CoverageTable,
     EditionDraft,
@@ -22,7 +22,7 @@ from .knowledge_edition import (
 )
 from .knowledge_intake import PinnedInputUnavailable
 from .operator_intake import Fact
-from .run_report import safe_url
+from .run_report import plan_design_lines, safe_url, validation_plan_lines
 from .truth_loop import checked_note
 
 
@@ -197,7 +197,57 @@ def describe_proposal(terms, route, facts):
     return "\n".join(lines)
 
 
+def plan_item_id(row):
+    kind, candidate = ("idea", row.idea) if isinstance(row, PlanIdea) else ("research", row.candidate)
+    fingerprint = digest(row.model_dump(mode="json", by_alias=True))
+    name = candidate.id[:ID_MAX - len(kind) - len(fingerprint) - 2]
+    return f"{kind}:{name}:{fingerprint}"
+
+
+def plan_items(draft):
+    items = {}
+    for row in (*draft.ideas, *draft.research):
+        ident = plan_item_id(row)
+        if ident in items:
+            raise ValueError("The Plan contains duplicate review items.")
+        if isinstance(row, PlanIdea):
+            candidate = row.idea
+            lines = [f"Goal: {row.goal_id} · Cost: {row.cost} {row.currency} · Planning ceiling: {row.budget} {row.currency}",
+                     f"Owner: {row.owner} · Stop: {row.stop_rule}"]
+            for action in row.actions:
+                refs = ", ".join(p.id for p in action.evidence_refs)
+                lines.append(f"{action.order}. {action.action} · {action.measure}: {action.target} · due {action.due_at.isoformat()} · Evidence: {refs}")
+            if row.design:
+                lines.extend(plan_design_lines(row.design.model_dump(mode="json")))
+            source = ", ".join(p.id for p in row.reasons)
+        else:
+            candidate = row.candidate
+            if row.discriminator == "conditional_research":
+                lines = validation_plan_lines(row.model_dump(mode="json"))
+            else:
+                lines = [f"Research question — {row.requested_scope}", f"Requested check — {row.knowledge_request}",
+                         f"Evidence needed — {row.resume_condition}", f"Revisit when — {row.revisit_trigger}",
+                         f"Research desk — {', '.join(row.assigned_desks)}", f"Review by — {row.expires.date()}"]
+            source = row.affected_claim.id
+        fingerprint = ident.rsplit(":", 1)[1]
+        items[ident] = ReviewItem(ident, candidate.id, source, fingerprint, digest(["plan", ident]), "\n".join(lines))
+    return items
+
+
+def selected_plan(draft, subject, keep):
+    ideas = tuple(row for row in draft.ideas if plan_item_id(row) in keep)
+    research = tuple(row for row in draft.research if plan_item_id(row) in keep)
+    chosen = {row.idea.id for row in ideas}
+    return PlanDraft.model_validate({
+        **dict(draft), "decision_line": tuple(row for row in draft.decision_line if row.idea_id in chosen),
+        "ideas": ideas, "research": research, "goal_id": ideas[0].goal_id if ideas else None,
+        "selected_from": subject,
+    })
+
+
 def review_items(content, admission, state):
+    if admission.kind == "plan":
+        return plan_items(content.get(state["artifact"].pin, PlanDraft))
     if admission.kind == "opportunity":
         rows = {}
         body = state["draft_body"]
@@ -242,11 +292,11 @@ def review_items(content, admission, state):
 
 
 def review_subject(admission, state):
-    if admission.kind == "knowledge":
+    if admission.kind in ("knowledge", "plan"):
         return state["artifact"].pin
     if admission.kind == "opportunity":
         return Pin(id="opportunities", version="1", sha256=digest(state["draft_body"]))
-    raise ValueError("Use the whole-stage review for the plan.")
+    raise ValueError("Unknown review stage.")
 
 
 def check_proposed_selection(admission, body, keep):
@@ -303,6 +353,10 @@ def selection(content, admission, state, review):
                              "selected": choice.selected, "note": note})
     if admission.kind == "opportunity":
         check_proposed_selection(admission, state["draft_body"], keep)
+    if admission.kind == "plan" and not keep:
+        if not items:
+            raise ValueError("The Plan contains no items to select.")
+        return "reject", None, {"draft": None, "artifact": None, "research": ()}, feedback
     if len(keep) == len(items):
         return "approve", subject, {}, feedback
     if admission.kind == "knowledge":
@@ -323,6 +377,14 @@ def selection(content, admission, state, review):
             "edition_view": view,
             "operator_question_ids": tuple(q.question_id for q in revised.questions if q.status == "open"),
         }
+    elif admission.kind == "plan":
+        draft = selected_plan(content.get(subject, PlanDraft), subject, keep)
+        pin = content.put("plan", draft)
+        artifact = state["artifact"]
+        updates = {"draft": draft, "research": draft.research, "artifact": artifact.model_copy(update={
+            "pin": pin, "supersedes": subject,
+            "output": artifact.output.model_copy(update={"pin": pin, "private_path": pin.sha256}),
+        })}
     else:
         body = selected_opportunities(state["draft_body"], keep)
         pin = subject.model_copy(update={"sha256": digest(body)})

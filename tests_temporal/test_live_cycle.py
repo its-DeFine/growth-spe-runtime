@@ -158,6 +158,7 @@ with Path({str(opened)!r}).open("a") as log:
     monkeypatch.setattr(live_cycle, "MACOS_OPEN", str(opener), raising=False)
     monkeypatch.setenv("SPE_RUNTIME_CONFIG", str(template))
     config = json.loads(template.read_bytes())
+    guest_plan_review = "private_context_file" in config
     budget, world_fact = first_cycle_inputs(template, (now + timedelta(days=2)).isoformat(), with_offer=with_offer)
 
     if draft_terms:
@@ -238,6 +239,8 @@ with Path({str(opened)!r}).open("a") as log:
             assigned = {"docs": "world_technology", "releases": "livepeer", "forum": "market_competitor"}
             body = {"rows": [[row["index"], "use", assigned.get(row["source"], "livepeer"), "Read this record."]
                              for row in req["candidates_as_data"]]}
+        elif req.get("task") == "choose_public_research_avenues":
+            body = {"prioritize": [], "deprioritize": []}
         elif req.get("task") == "plan_public_discovery":
             body = {"menu": [], "selected": []}
         elif req.get("desk") == "spe":
@@ -394,7 +397,7 @@ with Path({str(opened)!r}).open("a") as log:
                         ], capture_output=True, text=True, timeout=15)
                         assert shown.returncode == 0 and "Plan" in shown.stdout, shown
                         assert fact.fact_id in shown.stdout and "Reviewed evidence" in shown.stdout
-                        if "private_context_file" in config:
+                        if guest_plan_review:
                             from test_artifact_click import exercise_guest_gate
                             await asyncio.to_thread(exercise_guest_gate, template, pending, monkeypatch)
                             continue
@@ -513,11 +516,14 @@ with Path({str(opened)!r}).open("a") as log:
                 assert len(opened.read_text().splitlines()) == 3
                 assert json.loads((state / "current.json").read_bytes())["finished"] == "no new opportunities"
                 assert not json.loads(report.with_name("stages.json").read_bytes())["opportunity"]["opportunities"]
-                assert {(r["slot"], r["selected"], r["note"]) for r in desk_feedback[0]} == {
-                    ("livepeer.network.protocol_version", True, "Keep the release date."),
-                    ("world.technology.video", None if draft_terms else False, "Wait for stronger evidence."),
-                    ("park-release", False, ""),
+                expected_feedback = {
+                    ("knowledge", "livepeer.network.protocol_version", True, "Keep the release date."),
+                    ("knowledge", "world.technology.video", None if draft_terms else False, "Wait for stronger evidence."),
+                    ("opportunity", "park-release", False, ""),
                 }
+                if guest_plan_review:
+                    expected_feedback.add(("plan", "check-release", True, "Checked this fixture item."))
+                assert {(r["stage"], r["slot"], r["selected"], r["note"]) for r in desk_feedback[0]} == expected_feedback
                 assert len(list((state / "item-reviews").glob("*.json"))) == 4
                 # A whole-stage rejection records the exact receipt and stops dependent stages.
                 previous = (state / "approved-edition.json").read_bytes()

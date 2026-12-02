@@ -127,8 +127,17 @@ def test_mission_proposal_requires_venture_and_terms_without_creating_authority(
     assert PartnershipDesign.model_validate(design).mission_proposal.venture == mission["venture"]
 
 
-def test_recorded_delta_names_the_desk_date_change_and_citation(tmp_path):
-    source = pin("published-fact")
+def test_recorded_delta_names_the_desk_date_change_and_citation(tmp_path, knowledge_gate):  # noqa: F811
+    from test_live_cycle import snapshot as public_snapshot
+
+    from spe_runtime.v2.live_inputs import observation
+
+    app, _, sealed, _, _ = knowledge_gate
+    recorded = public_snapshot("releases", STAMP)
+    recorded["records"][0]["url"] = "https://source.example/recorded-release"
+    batch, _ = observation(app.state, recorded)
+    source = batch.records[0].content.pin
+    content = app.content
     tech = Fact(fact_id="world-tech", model="world", slot="world.technology.video", value="Version 2",
                 as_of=STAMP, provenance="sourced", source_pin=source.sha256)
     spe = Fact(fact_id="spe-tools", model="spe", slot="spe.tools.runtime", value="Pilot open",
@@ -140,15 +149,15 @@ def test_recorded_delta_names_the_desk_date_change_and_citation(tmp_path):
         FactReason(fact_id=spe.fact_id, before=None, after=spe, inputs=(source.sha256,), reason="Pilot opened"),
     ))
     edition = EditionDraft(
-        parent=parent, catalogue=pin(CATALOGUE.version), facts=(pin(tech.fact_id), pin(spe.fact_id)),
-        accepted=(), questions=(), charter=Charter(), coverage=pin("coverage"), update_record=pin("update"),
+        parent=parent, catalogue=content.put(CATALOGUE.version, CATALOGUE),
+        facts=tuple(content.put("fact", row) for row in (tech, spe)), accepted=(), questions=(), charter=Charter(),
+        coverage=sealed["artifact"].coverage, update_record=content.put("update", update),
     )
-    record = SimpleNamespace(
-        url="https://source.example/recorded-release", content=SimpleNamespace(pin=source), published_at=STAMP,
-    )
-    content = SimpleNamespace(get=lambda _, schema: {EditionDraft: edition, UpdateRecord: update}[schema])
-    state = {"artifact": SimpleNamespace(pin=pin("edition")),
-             "intake": [SimpleNamespace(pin=pin("source-batch"), records=[record])]}
+    original = sealed["artifact"]
+    subject = content.put("knowledge-edition", edition)
+    artifact = original.model_copy(update={"pin": subject, "output": original.output.model_copy(
+        update={"pin": subject, "private_path": subject.sha256})})
+    state = {"artifact": artifact, "intake": (batch,)}
     snapshot = stage_snapshot("knowledge", state, content)
     output = RunReports(tmp_path).write("run-key", "workflow", "knowledge", "completed", snapshot)
     for name in ("report.html", "report.md"):

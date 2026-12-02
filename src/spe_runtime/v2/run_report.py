@@ -180,6 +180,19 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         result["scores"] = [wire(row) for row in score_artifact("opportunities", body)]
         if not result["opportunities"]:
             result["opportunity_result"] = "no_candidates"
+    if stage == "plan" and decision and state.get("receipt_envelope"):
+        from .item_review import REVIEW_PIN, ItemReview, plan_items
+        from .review_authority import SignedReviewReceipt
+
+        receipt = SignedReviewReceipt.model_validate_json(state["receipt_envelope"]).receipt
+        if receipt.candidate and receipt.candidate.id == REVIEW_PIN:
+            ballot = content.get(receipt.candidate, ItemReview)
+            items = plan_items(content.get(receipt.subject, PlanDraft))
+            result["plan_choices"] = [
+                {"item_id": ident, "item": items[ident].slot, "selected": choice.selected, "note": choice.comment,
+                 "test": items[ident].description.splitlines()[0] if ident.startswith("research:") else ""}
+                for ident, choice in ballot.choices.items()
+            ]
     if draft:
         result["plans"] = [wire(row) for row in draft.ideas]
         result["scores"] = [wire(row) for row in score_artifact("plan", wire(draft))]
@@ -375,7 +388,7 @@ def sections_for(stages, *, preview_config=None):
         name = label(stage)
         if row["binding_digest"] and row["phase"] == "awaiting_review":
             decisions.append(f"{name}: approve, reject or request a change. Use the signed review channel.")
-            if stage in ("knowledge", "opportunity"):
+            if stage in ("knowledge", "opportunity", "plan"):
                 decisions.append("Run scripts/review.sh items. Choose Yes or No for each item you want to decide. "
                                  "Leave other items pending. Comments are optional.")
             if stage == "knowledge" and preview_config:
@@ -389,6 +402,10 @@ def sections_for(stages, *, preview_config=None):
             decisions.append(f"Decision reference: {row['binding_digest']}")
         elif row["decision"]:
             decisions.append(f"{name}: {row['decision']} recorded.")
+            for choice in row.get("plan_choices", []):
+                status = {True: "Selected", False: "Declined", None: "Pending"}[choice["selected"]]
+                title = " · ".join(filter(None, (choice["item"], choice["test"])))
+                decisions.append(f"{status} · {title}" + (f" · {choice['note']}" if choice["note"] else ""))
         for target, link_label in (("phoenix", "Phoenix trace"), ("temporal", "Temporal timeline")):
             url = safe_url(row[target])
             evidence.append((f"{name}: {link_label}", url))
@@ -553,11 +570,8 @@ def at_a_glance(stages, delta, new, changed):
         lines.append(f"The Plan contains {count} no-spend research {'test' if count == 1 else 'tests'}.")
     for stage, row in ordered_stages(stages):
         name = label(stage)
-        if row["binding_digest"] and row["phase"] == "awaiting_review":
-            if stage in ("knowledge", "opportunity"):
-                lines.append(f"{name} is ready for review. Only the items you mark Yes and sign can move on.")
-            else:
-                lines.append(f"{name} is ready for review. Your signature records your decision on the whole plan.")
+        if row["binding_digest"] and row["phase"] == "awaiting_review" and stage in ("knowledge", "opportunity", "plan"):
+            lines.append(f"{name} is ready for review. Only the items you mark Yes and sign can move on.")
     if stages.get("knowledge", {}).get("has_edition"):
         lines.append(f"Fact book: {new} new and {changed} changed facts in this draft.")
         for key, desk in DESKS.items():

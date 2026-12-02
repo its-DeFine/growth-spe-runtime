@@ -727,3 +727,73 @@ print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":8,"output_to
                     await monitor
 
     asyncio.run(run())
+
+
+def test_private_cycle_freezes_role_grades_before_model_work(tmp_path, authority, monkeypatch):  # noqa: F811
+    from spe_runtime.v2 import phoenix_grading
+    from spe_runtime.v2.live_inputs import knowledge_context
+    from spe_runtime.v2.model_port import ModelReply
+    from spe_runtime.v2.provider_routing import usage_for
+    from spe_runtime.v2.qualified_worker import Runtime, edition_budget_port
+
+    template = configure_first_cycle(tmp_path, authority)
+    config = live_cycle.read(template)
+    config.update(private_context_file="context.json", phoenix_grading={
+        "enabled": True, "endpoint": "http://127.0.0.1:6006", "project": "fixture",
+        "grader": "human", "content": "review_text"})
+    packet = template.parent / "context.json"
+    packet.write_text(json.dumps({"context_id": "fixture", "context_version": "1", "classification": "private",
+                                  "sources": [{"id": "fixture"}], "premises": ["Sample."]}))
+    packet.chmod(0o600)
+    live_cycle.save(template, config)
+    rt = Runtime(template)
+    rt.adapter.enabled = True
+    reads, prompts, observed = [], [], []
+
+    def previous(state, *, cycle, **kwargs):
+        reads.append(cycle)
+        return {"knowledge": {"desk_analyst": list(observed)}} if observed else {}
+
+    def local_actor(call, route, prompt):
+        prompts.append(json.loads(prompt.split("\n", 1)[1]))
+        return ModelReply(output={"recorded": True}, usage=usage_for(call, route, (12, 4)))
+
+    def start():
+        current = live_cycle.load_cycle(rt.state, private_v1=True)
+        live_cycle.bind_cycle_context(template, config, rt.state, current)
+        return current
+
+    def send(current, role, ident, *, namespace="default", stage="knowledge"):
+        cycle = current["cycle"]
+        context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
+        if stage != "knowledge":
+            context = context.model_copy(update={"operation_id": cycle + "-" + stage})
+        port = edition_budget_port(rt.ledger, namespace, stage, context, cycle)
+        port.call(role, {"task": "fixture"}, call_id=ident)
+        return prompts[-1]
+
+    monkeypatch.setattr(phoenix_grading, "previous_role_grades", previous)
+    monkeypatch.setattr(rt.adapter, "invoke_route", local_actor)
+    first = start()
+    assert "previous_role_grades_as_data" not in send(first, "desk_analyst", "first")
+    observed.append({"source_cycle": first["cycle"], "evaluator": "human", "criterion": "grounding",
+                     "score": 0.5, "reason": "Separate assumptions from observations.",
+                     "suggestion": "Cite the observation that supports each claim."})
+    # A grade received after the run began cannot alter a pending or retried prompt.
+    live_cycle.bind_cycle_context(template, config, rt.state, first)
+    assert "previous_role_grades_as_data" not in send(first, "desk_analyst", "pending")
+    live_cycle.save(rt.state / "current.json", {**first, "finished": "no new opportunities"})
+    second = start()
+    matching = send(second, "desk_analyst", "second")
+    assert matching["previous_role_grades_as_data"] == observed
+    assert all(name not in matching for name in ("decision", "approved_output", "envelope"))
+    assert "previous_role_grades_as_data" not in send(second, "reviewer", "other-role")
+    assert "previous_role_grades_as_data" not in send(second, "desk_analyst", "other-project", namespace="another")
+    assert "previous_role_grades_as_data" not in send(second, "desk_analyst", "other-stage", stage="opportunity")
+    observed.clear()
+    live_cycle.bind_cycle_context(template, config, rt.state, second)
+    before = len(prompts)
+    send(second, "desk_analyst", "second")
+    assert len(prompts) == before  # No new physical actor call after replaying the frozen prompt.
+    assert send(second, "desk_analyst", "second-again") == matching
+    assert reads == [first["cycle"], second["cycle"]]

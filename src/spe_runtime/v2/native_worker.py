@@ -180,7 +180,9 @@ class ActivityWorker:
             raise ApplicationError("Unknown SPE activity binding", non_retryable=True)
         node = workload.steps[request.step]
         values = decode(request.state)
-        eligible = self.capture_model is not None and supervised_model_step(request.kind, request.step)
+        # The authorized recovery CLI also runs this node, outside a live Temporal Activity.
+        eligible = self.capture_model is not None and activity.in_activity() and supervised_model_step(
+            request.kind, request.step)
         with self.capture_model(request, runtime) if eligible else nullcontext([]) as proposals:
             result = node(values, runtime) if len(inspect.signature(node).parameters) > 1 else node(values)
         if SUPERVISOR_RECEIPT in result:

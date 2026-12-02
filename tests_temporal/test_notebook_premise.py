@@ -363,6 +363,8 @@ def model(route, prompt):
     if req.get("task") == "select_public_sources":
         body = {"rows": [[row["index"], "use", {"docs":"world_technology", "forum":"market_competitor"}
                           .get(row["source"], "livepeer"), "Read source."] for row in req["candidates_as_data"]]}
+    elif req.get("task") == "choose_public_research_avenues":
+        body = {"prioritize": [], "deprioritize": []}
     elif req.get("task") == "plan_public_discovery":
         body = {"menu": [], "selected": []}
     elif req.get("desk") == "spe":

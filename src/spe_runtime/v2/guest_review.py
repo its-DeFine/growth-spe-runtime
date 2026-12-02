@@ -26,6 +26,11 @@ from .runtime_config import RuntimeConfig, parse_private_document
 
 ROUTE = re.compile(r"(?:[a-f0-9]{64}/(?:submit|prepared|signed))?")
 LIMIT = 256 * 1024
+PLAN_OUTCOMES = {
+    "approved": "The signed private plan is recorded.",
+    "approved research plan": "The selected research briefs are recorded for further review.",
+    "plan: rejected": "The final Plan decision closed this cycle without an approved plan.",
+}
 
 
 def state_for(config):
@@ -139,7 +144,11 @@ class GuestHandler(ReviewHandler):
         try:
             current = json.loads((self.server.state / "current.json").read_bytes())
             if current.get("finished"):
-                self.show(page("Cycle finished", f"<p>{escape(str(current['finished']))}</p>"))
+                outcome = current["finished"]
+                if outcome in PLAN_OUTCOMES:
+                    self.show(page("Cycle complete", f"<p>{PLAN_OUTCOMES[outcome]}</p>"))
+                else:
+                    self.show(page("Cycle finished", f"<p>{escape(str(outcome))}</p>"))
                 return
             if not current.get("stages"):
                 self.show(page("Preparing the next review", "<p>Reload this page to see the current stage.</p>"))
@@ -177,7 +186,17 @@ class GuestHandler(ReviewHandler):
                     raise ValueError("A single signed review is required.")
                 signed = SignedReviewReceipt.model_validate_json(data["envelope"])
                 asyncio.run(book.accept(signed))
-                self.send_json({"accepted": True, "run": book.pending["run"], "receipt_id": signed.receipt_id})
+                accepted = {"accepted": True, "run": book.pending["run"], "receipt_id": signed.receipt_id}
+                if book.admission.kind == "plan":
+                    try:
+                        current = json.loads((self.server.state / "current.json").read_bytes())
+                    except (OSError, ValueError):
+                        current = {}
+                    if (current.get("cycle") == book.admission.cycle_id
+                            and current.get("stages", {}).get("plan") == book.pending["admission"]
+                            and current.get("finished") in PLAN_OUTCOMES):
+                        accepted["cycle_outcome"] = current["finished"]
+                self.send_json(accepted)
         except (KeyError, OSError, ValueError, TemporalError, RuntimeError):
             self.show(page("Review refused", "<p>Reload the current review and check the pending decision.</p>"), 409)
 

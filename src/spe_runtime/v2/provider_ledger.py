@@ -28,6 +28,7 @@ from .model_port import (
     Slot,
     input_digest,
 )
+from .private_context import coaching_fields
 from .provider_concurrency import (
     WaitForProvider,
     check_dispatch_deadline,
@@ -512,9 +513,18 @@ class StagePort:
     def __init__(self, ledger: ProviderLedger, scope: str):
         self.ledger = ledger
         self.scope = scope
+        self.role_coaching = {}
+        self.after_role = None
+
+    def coached_request(self, role, request):
+        return {**request, **coaching_fields(self.role_coaching.get(role))}
 
     def call(self, role: str, request: dict, *, call_id: str, slot: Slot = "primary") -> MeteredReply:
-        return self.ledger.call(self.scope, role, request, call_id=call_id, slot=slot)
+        request = self.coached_request(role, request)
+        reply = self.ledger.call(self.scope, role, request, call_id=call_id, slot=slot)
+        if self.after_role:
+            self.after_role(role=role, call_id=call_id, request=request, reply=reply)
+        return reply
 
 
 def capability_admission(state, namespace, scope, call_id, admission_pin):

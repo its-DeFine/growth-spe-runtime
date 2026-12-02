@@ -70,6 +70,24 @@ def _approves(envelope: SignedReviewReceipt, artifact_digest: str, kind: str) ->
     )
 
 
+def _approves_plan(content, envelope, plan):
+    if _approves(envelope, plan.sha256, "plan"):
+        return True
+    from .item_review import REVIEW_PIN, ItemReview, plan_items, selected_plan
+
+    receipt = envelope.receipt
+    if (envelope.binding.kind != "plan" or receipt.decision != "supersede" or receipt.approved_output != plan
+            or receipt.subject.sha256 != envelope.binding.artifact_digest
+            or not receipt.candidate or receipt.candidate.id != REVIEW_PIN):
+        return False
+    ballot = content.get(receipt.candidate, ItemReview)
+    proposal = content.get(receipt.subject, PlanDraft)
+    keep = {ident for ident, choice in ballot.choices.items() if choice.selected}
+    return (ballot.subject == receipt.subject and ballot.research is None
+            and ballot.choices.keys() == plan_items(proposal).keys() and 0 < len(keep) < len(ballot.choices)
+            and content.get(plan, PlanDraft) == selected_plan(proposal, receipt.subject, keep))
+
+
 def record_plan_approval(content: EditionContent, state: Mapping) -> Pin:
     """Store the approval of a finished plan operation. Any other end state is refused."""
     artifact, row = state.get("artifact"), state.get("owner_plan")
@@ -78,14 +96,14 @@ def record_plan_approval(content: EditionContent, state: Mapping) -> Pin:
     except ValueError:
         raise PlanNotApproved("the plan operation holds no signed decision") from None
     if (
-        state.get("decision") != FinalReviewOutcome.APPROVE
+        state.get("decision") not in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE)
         or artifact is None
         or row is None
         or state.get("approved_digest") != artifact.pin.sha256
         or row.payload_sha256 != artifact.pin.sha256
         or envelope.receipt_id != state.get("receipt_id")
         or envelope_digest(envelope) != state.get("receipt_digest")
-        or not _approves(envelope, artifact.pin.sha256, "plan")
+        or not _approves_plan(content, envelope, artifact.pin)
     ):
         raise PlanNotApproved("the signed decision does not approve this sealed plan")
     content.get(artifact.pin, PlanDraft)  # the sealed body must still match its pin
@@ -128,7 +146,7 @@ class ReviewedPlans:
                 record.review.sha256 == record.receipt_digest == envelope_digest(envelope)
                 and envelope.receipt_id == record.receipt_id
                 and (record.receipt_id, record.receipt_digest) in used
-                and _approves(envelope, plan_id, "plan")
+                and _approves_plan(self.content, envelope, record.plan)
             ):
                 return plan
         raise PlanNotApproved("no recorded human approval binds this plan")
