@@ -918,3 +918,39 @@ def test_context_choice_uses_next_knowledge_admission(config):
         assert client.post("note", data={**form, "action": "local"}).status_code == 303
         assert "3 private" in client.get("").raise_for_status().text and not notebook.working_context()
         assert admitted.working_context and (book.state / "content" / admitted.working_context.sha256).is_file()
+
+
+def test_new_cycle_archives_previous_desk_choices_before_knowledge_review(config, monkeypatch):
+    import asyncio
+
+    from spe_runtime.public_sources import saved_snapshots
+    from spe_runtime.v2 import live_cycle
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, matching_key
+    from spe_runtime.v2.research_choices_summary import formal_desk_choices
+
+    book = Preview.load(config)
+    source_key = matching_key(next(iter(book.items.values())))
+    old = Draft(scope=book.scope, cycle="previous", choices={source_key: DraftChoice(selected=True)},
+                desk_choices={digest("previous proposal"): DraftChoice(selected=False, comment="Reviewed earlier.")})
+    book.path.write_text(old.model_dump_json())
+    original = book.path.read_bytes()
+    desk = {"desk": "spe", "coverage": {"status": "partial", "scope": "pilot", "missing": []},
+            "fact_ids": [], "proposals": [{"statement": "Fresh proposal.", "source": "https://example.org/pilot"}]}
+    (book.state / "claim-review-desk-results.json").write_text(json.dumps({"cycle": book.cycle, "desk_results": [desk]}))
+    version, _, proposals, _ = book.current()
+    with pytest.raises(ValueError, match="preparing its review draft"):
+        book.save(version, {key: DraftChoice(selected=True) for key in proposals})
+    assert book.path.read_bytes() == original
+    monkeypatch.setattr(live_cycle, "collect", lambda state, cycle, started, catalog: saved_snapshots(state, cycle, catalog))
+    asyncio.run(live_cycle.run_cycle(config, collect_only=True))
+
+    review = formal_desk_choices(book.state, scope=book.scope, cycle=book.cycle)
+    assert [(r.statement, r.selected, r.comment) for r in review.rows] == [("Fresh proposal.", None, "")]
+    current = Draft.model_validate_json(book.path.read_bytes())
+    assert current.cycle == book.cycle and current.choices == old.choices and not current.desk_choices
+    archives = list((book.state / "review-drafts").iterdir())
+    assert len(archives) == 1 and archives[0].read_bytes() == original
+    updated = current.model_copy(update={"desk_choices": {review.rows[0].id: DraftChoice(selected=True)}})
+    book.path.write_text(updated.model_dump_json())
+    asyncio.run(live_cycle.run_cycle(config, collect_only=True))
+    assert book.path.read_text() == updated.model_dump_json() and archives[0].read_bytes() == original

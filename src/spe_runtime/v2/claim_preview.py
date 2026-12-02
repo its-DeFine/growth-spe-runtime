@@ -426,6 +426,8 @@ class Preview:
         with (self.state / "claim-review-draft.lock").open("ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             version, old, proposals, summary = self.current()
+            if old.cycle != self.cycle:
+                raise ValueError("The new cycle is preparing its review draft. Reload before saving.")
             if version != token:
                 raise ValueError("The draft or proposals changed. Reload the preview to see the latest choices.")
             source_rows = {**old.choices, **{k: v for k, v in choices.items() if k not in proposals}}

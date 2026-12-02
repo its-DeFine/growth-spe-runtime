@@ -26,7 +26,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from ..contracts import canonical, digest
 from ..public_sources import saved_snapshots
 from ..source_catalog import DEFAULT_CATALOG, source_ids
-from .claim_preview import DESK_RESULTS_NAME, CycleDeskResults, SourceCheckCounts, proposal_duplicate_groups
+from .claim_preview import DESK_RESULTS_NAME, DRAFT_NAME, CycleDeskResults, Draft, SourceCheckCounts, proposal_duplicate_groups
 from .contracts import Pin
 from .hypothesis_check import check_hypotheses
 from .live_inputs import collect, knowledge, knowledge_context, opportunity, plan
@@ -104,6 +104,28 @@ def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
         }
         save(path, current)
     return current
+
+
+def prepare_cycle_draft(state, current, namespace):
+    path = state / DRAFT_NAME
+    cycle = current["cycle"]
+    with (state / "claim-review-draft.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not path.exists():
+            return
+        if read(state / "current.json")["cycle"] != cycle:
+            raise ValueError("The cycle changed before its review draft was prepared.")
+        raw = path.read_bytes()
+        draft = Draft.model_validate_json(raw)
+        if draft.cycle == cycle:
+            return
+        archive = private_dir(state / "review-drafts")
+        write_immutable(archive / (sha256(raw).hexdigest() + ".json"), raw)
+        context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
+        scope = scope_of(namespace, context)
+        # Source choices have stable keys. Desk proposals are specific to one cycle.
+        fresh = Draft(scope=scope, cycle=cycle, choices=draft.choices if draft.scope == scope else {})
+        replace_file(path, fresh.model_dump_json())
 
 
 def admit(root, config, current, manifest):
@@ -427,6 +449,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
         else:
             current = load_cycle(state, new=new, source_catalog=config.get("source_catalog", DEFAULT_CATALOG))
         cycle = current["cycle"]
+        prepare_cycle_draft(state, current, server.namespace)
         print(f"Cycle {cycle}", flush=True)
         catalog = current.get("source_catalog", DEFAULT_CATALOG)
         if discover_sources_only:
