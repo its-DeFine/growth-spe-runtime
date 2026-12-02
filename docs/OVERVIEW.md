@@ -15,6 +15,11 @@ An **edition** is one version of the book. Each new edition records its parent, 
 Temporal remembers where an edition stopped and which human decision it needs. You can start a private cycle manually. The optional guest scheduler checks at 17:00 UTC each day. Starting on its configured first edition date, every third day is an edition day. A new schedule starts paused. The edition runs Knowledge, then Opportunity and Plan as the signed choices permit. [Edition clock](../src/spe_runtime/v2/edition_clock.py) · [Schedule registration](../src/spe_runtime/v2/guest_cadence.py) · [Native worker guide](TEMPORAL-NEXT.md)
 
 ```mermaid
+---
+config:
+  themeVariables:
+    edgeLabelBackground: "#e5e9ef"
+---
 flowchart TD
     Sources["Dated source records"] --> K["Knowledge"]
     Inbox["Signed operator statements"] --> K
@@ -25,6 +30,17 @@ flowchart TD
     O -.->|Missing fact| K
     O -->|Selected opportunities| P["Plan drafts a proposal"]
     P -->|Signed selection| Q["Private plan for the owner"]
+    classDef knowledgeStage fill:#d6e9fa,stroke:#447ba3,color:#123650
+    classDef opportunityStage fill:#e9ddfb,stroke:#8660ad,color:#3c2357
+    classDef planStage fill:#ffe6ad,stroke:#a37121,color:#4c3210
+    classDef owner fill:#ceecd8,stroke:#478660,color:#153d28,stroke-width:2px
+    classDef record fill:#e5e9ef,stroke:#64748b,color:#253347
+    class K knowledgeStage
+    class O opportunityStage
+    class P planStage
+    class H owner
+    class Sources,Inbox,E,B,Q record
+    linkStyle default color:#253347
 ```
 
 1. **Start with a known edition.** The operator supplies the last approved edition, permitted source records and a snapshot of the operator inbox. For example, a release note can support a fact about a new feature. A signed inbox statement can supply a fact, correct a previous statement or set a goal. The worker checks the signer and the statement before accepting it. It uses digital fingerprints to identify the exact inputs.

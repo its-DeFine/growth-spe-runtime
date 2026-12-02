@@ -10,6 +10,8 @@ The first completed run proposed tests for [Lao subtitles and microscope focus c
 
 Each row of desks or scouts works in parallel. Temporal waits at each owner decision. A rejected stage ends the cycle, and an empty shortlist can end it at Opportunity.
 
+Blue marks Knowledge, purple marks Opportunity, and amber marks Plan. The green hexagons show where the owner decides.
+
 ```mermaid
 flowchart TD
     accTitle: How the Growth SPE agents prepare a plan
@@ -41,8 +43,19 @@ flowchart TD
     end
     o --> writer
     p --> output["Private plan"]
-    classDef owner fill:#e1f4e9,stroke:#28704c,color:#103a26,stroke-width:2px
+    classDef knowledgeStage fill:#d6e9fa,stroke:#447ba3,color:#123650
+    classDef opportunityStage fill:#e9ddfb,stroke:#8660ad,color:#3c2357
+    classDef planStage fill:#ffe6ad,stroke:#a37121,color:#4c3210
+    classDef owner fill:#ceecd8,stroke:#478660,color:#153d28,stroke-width:2px
+    classDef record fill:#e5e9ef,stroke:#64748b,color:#253347
+    class input,l,t,m,s,evidence knowledgeStage
+    class opp,buyer,capability,market,editor,check opportunityStage
+    class writer,review planStage
     class k,o,p owner
+    class output record
+    style knowledge fill:transparent,stroke:#447ba3
+    style opportunity fill:transparent,stroke:#8660ad
+    style plan fill:transparent,stroke:#a37121
 ```
 
 1. **Collect the sources.** The collector saves records with their source links and retrieval times. A forum post proposing a pilot documents that someone suggested it. A claim that the pilot ran needs a source showing what happened.

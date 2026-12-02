@@ -5,6 +5,11 @@ You can tell SPE something you know, such as “The owner can review the pilot o
 An agent can suggest a fact. Its suggestion waits in a queue until you decide. Approving a suggestion signs its exact words and source for the next edition. Rejecting it keeps it out. The whole edition still goes through its usual signed review.
 
 ```mermaid
+---
+config:
+  themeVariables:
+    edgeLabelBackground: "#e5e9ef"
+---
 flowchart TD
     A[Agent suggests a fact] --> B{Owner decides}
     B -->|Reject| C[Keep the reason in the queue history]
@@ -14,6 +19,13 @@ flowchart TD
     D --> H[Next Knowledge run]
     G --> H
     H --> I[Reviewed edition and private report]
+    classDef knowledgeStage fill:#d6e9fa,stroke:#447ba3,color:#123650
+    classDef owner fill:#ceecd8,stroke:#478660,color:#153d28,stroke-width:2px
+    classDef record fill:#e5e9ef,stroke:#64748b,color:#253347
+    class A,H knowledgeStage
+    class B,E,G owner
+    class C,D,F,I record
+    linkStyle default color:#253347
 ```
 
 ## Run the demo

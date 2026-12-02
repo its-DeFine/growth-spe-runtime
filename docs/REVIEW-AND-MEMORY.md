@@ -25,6 +25,10 @@ flowchart TD
     Receipt --> Kept[Kept items go to the next stage]
     Receipt --> Memory[Comments and reasons go into private memory]
     Memory --> Next[Next report shows Your earlier comments]
+    classDef owner fill:#ceecd8,stroke:#478660,color:#153d28,stroke-width:2px
+    classDef record fill:#e5e9ef,stroke:#64748b,color:#253347
+    class Review owner
+    class Draft,Receipt,Kept,Memory,Next record
 ```
 
 ## What comes back next time
