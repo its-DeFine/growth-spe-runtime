@@ -1,0 +1,107 @@
+name: Test and build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      phoenix:
+        image: arizephoenix/phoenix@sha256:431274c2e151c0341a3bb44e2c7381a9c2115f744bd57fd9b2ecee0c58299eab # 22.1.0
+        env:
+          PHOENIX_ENABLE_AUTH: 'false'
+        ports:
+          - '127.0.0.1:6006:6006'
+    env:
+      SPE_TEST_PHOENIX: http://127.0.0.1:6006
+      SPE_TEST_PHOENIX_ORIGIN: http://127.0.0.1:6006
+      SPE_TEST_PHOENIX_PROJECT: spe-synthetic-ci
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@3259c6206f993105e3a61b142c2d97bf4b9ef83d # v7.1.0
+        with:
+          version: '0.10.7'
+          python-version: '3.12'
+          enable-cache: false
+
+      - name: Install the official Temporal CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error --retry 3 --output temporal.tar.gz \
+            https://github.com/temporalio/cli/releases/download/v1.10.1/temporal_cli_1.10.1_linux_amd64.tar.gz
+          echo '4c1500e2ce2d4de136e5fe8852d9b7f82eb62f19b6b383b3e0c040519a9d20b1  temporal.tar.gz' | sha256sum --check
+          mkdir -p temporal-bin
+          tar -xzf temporal.tar.gz -C temporal-bin temporal
+          ./temporal-bin/temporal --version
+          echo "$RUNNER_TEMP/temporal-bin" >> "$GITHUB_PATH"
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Create a synthetic project in the disposable Phoenix service
+        run: |
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 2 \
+            --max-time 5 "$SPE_TEST_PHOENIX/healthz" > /dev/null
+          curl --fail --silent --show-error --json "{\"name\":\"$SPE_TEST_PHOENIX_PROJECT\"}" \
+            "$SPE_TEST_PHOENIX/v1/projects" > /dev/null
+
+      - name: Run the published tests
+        run: |
+          export SPE_AB_TEMPORAL="$(command -v temporal)"
+          uv run --locked pytest -q -ra --junitxml="$RUNNER_TEMP/pytest.xml"
+          python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          # These opt-in cases require the original external B2 recordings.
+          missing_lab = "shared Temporal lab assets are not installed"
+          allowed = {
+              "tests_temporal.test_b2_recovery": missing_lab,
+              "tests_temporal.test_b2_stage_cost": "No module named 'fixture_port'",
+              "tests_temporal.test_qualified_cycle": missing_lab,
+              "tests_temporal.test_run_report.test_full_fixture_run_writes_draft_and_completed_reports": missing_lab,
+          }
+          for case in ET.parse(sys.argv[1]).iter("testcase"):
+              skipped = case.find("skipped")
+              if skipped is not None:
+                  name = ".".join(filter(None, [case.get("classname"), case.get("name")]))
+                  if name not in allowed or allowed[name] not in (skipped.text or ""):
+                      raise SystemExit(f"Unexpected test skip: {name}: {skipped.text}")
+          PY
+
+      - name: Build and verify the wheel
+        run: |
+          uv run --locked python scripts/build_offline_wheel.py HEAD --out-dir dist
+          uv pip install --python .venv/bin/python --no-deps --reinstall dist/*.whl
+          .venv/bin/python -I - <<'PY'
+          import json
+          import os
+          from importlib.metadata import version
+          from importlib.resources import files
+          from spe_runtime import __version__
+          assert version("spe-ecosystem-runtime") == __version__
+          assert json.loads(files("spe_runtime").joinpath("build_provenance.json").read_text())["commit"] == os.environ["GITHUB_SHA"]
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{__version__}":
+              raise SystemExit(f"Release tag must be v{__version__}")
+          PY
+          .venv/bin/spe-temporal --help > /dev/null
+          .venv/bin/spe-truth --help > /dev/null
+          (cd dist && sha256sum *.whl > SHA256SUMS)
+
+      - name: Retain the checked release wheel
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: spe-runtime-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error

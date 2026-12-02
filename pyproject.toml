@@ -1,0 +1,38 @@
+[project]
+name = "spe-ecosystem-runtime"
+dynamic = ["version"]
+description = "SPE native Temporal runtime: public-source private reporting and combined discovery/incentive design"
+requires-python = ">=3.12,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = [
+    "temporalio==1.36.0",
+    "opentelemetry-sdk>=1.38,<2",
+    "httpx>=0.28,<1",
+    "pydantic>=2.12,<3",
+    "cryptography>=44,<50",
+    "opentelemetry-exporter-otlp-proto-http>=1.38,<2",
+]
+
+[project.scripts]
+spe-truth = "spe_runtime.v2.truth_cli:main"
+spe-temporal = "spe_runtime.v2.qualified_worker:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/spe_runtime/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spe_runtime"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests_temporal"]
+
+[tool.ruff]
+line-length = 110

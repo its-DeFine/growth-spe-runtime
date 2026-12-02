@@ -1,0 +1,17 @@
+#cloud-config
+users: []
+disable_root: true
+ssh_pwauth: false
+package_update: true
+package_upgrade: false
+packages:
+  - qemu-guest-agent
+  - docker.io
+  - docker-compose
+  - ca-certificates
+  - curl
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent.service]
+  - [systemctl, enable, --now, docker.service]
+  - [systemctl, disable, --now, ssh.socket]
+  - [systemctl, disable, --now, ssh.service]

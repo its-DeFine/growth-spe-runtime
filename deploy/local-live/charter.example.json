@@ -1,0 +1,25 @@
+{
+  "goals": [
+    {
+      "id": "G1",
+      "words": "Measure caption accuracy on sample clips.",
+      "success_measure": "Count sample clips with a reviewed caption."
+    },
+    {
+      "id": "G2",
+      "words": "Measure how long sample clips take to process.",
+      "success_measure": "Record the elapsed seconds for each sample clip."
+    }
+  ],
+  "priority": [
+    "G1",
+    "G2"
+  ],
+  "red_lines": [
+    {
+      "id": "R1",
+      "words": "Use only the sample clips in this trial.",
+      "check": "Confirm that each clip appears in the sample manifest."
+    }
+  ]
+}

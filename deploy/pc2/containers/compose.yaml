@@ -1,0 +1,91 @@
+name: spe
+
+x-runtime: &runtime
+  image: ${SPE_IMAGE:?Set SPE_IMAGE to the locally built spe-runtime release tag}
+  pull_policy: never
+  platform: linux/amd64
+  user: "10001:10001"
+  network_mode: host
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+  restart: "on-failure:3"
+  stop_grace_period: 45s
+  depends_on:
+    temporal:
+      condition: service_healthy
+  logging: &logging
+    driver: local
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+services:
+  temporal:
+    image: temporalio/temporal:1.10.1@sha256:b228dadf9cdb6c7c02a1394b89dd76f827aac9760e458fce42f0899a10141225
+    platform: linux/amd64
+    user: "10002:10002"
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,mode=1777"]
+    environment:
+      HOME: /tmp
+      USER: spe-temporal
+    restart: "on-failure:3"
+    stop_grace_period: 45s
+    logging: *logging
+    command: ["server", "start-dev", "--ip", "127.0.0.1", "--port", "${SPE_TEMPORAL_PORT:-7233}", "--ui-ip", "127.0.0.1", "--ui-port", "${SPE_TEMPORAL_UI_PORT:-8233}", "--ui-disable-news-fetch", "--db-filename", "/data/temporal.sqlite"]
+    volumes:
+      - type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/temporal
+        target: /data
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:${SPE_TEMPORAL_PORT:-7233}", "--command-timeout", "3s"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+
+  cadence:
+    <<: *runtime
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /var/lib/spe-provider
+    command: ["python", "-m", "spe_runtime.v2.guest_cadence", "--config", "/var/lib/spe/runtime.json"]
+    volumes:
+      - &state
+        type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/runtime
+        target: /var/lib/spe
+        bind: {create_host_path: false}
+      - &config
+        type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/config/runtime.json
+        target: /var/lib/spe/runtime.json
+        read_only: true
+        bind: {create_host_path: false}
+      - &trust
+        type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/trust
+        target: /etc/spe/trust
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/private
+        target: /etc/spe/private
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SPE_DATA_ROOT:-/var/lib/spe-deployment}/provider
+        target: /var/lib/spe-provider
+        bind: {create_host_path: false}
+
+  review:
+    <<: *runtime
+    command: ["python", "-m", "spe_runtime.v2.guest_review", "serve", "--config", "/var/lib/spe/runtime.json", "--port", "${SPE_REVIEW_PORT:-8790}"]
+    volumes: [*state, *config, *trust]

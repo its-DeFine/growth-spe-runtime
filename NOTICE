@@ -1,0 +1,10 @@
+SPE Ecosystem Runtime
+
+The Goal Workspace public project informed this runtime's attempt identity, trace
+evaluation and evidence-receiver design. The Apache License 2.0 text in LICENSE
+was retained from that project.
+
+Upstream: https://github.com/its-DeFine/goal-workspace-public
+
+Separately installed dependencies and integrated services retain their own
+licenses and terms.

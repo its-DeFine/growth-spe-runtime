@@ -1,0 +1,70 @@
+{
+  "source_catalog": "gpu-market-v1",
+  "state_dir": "state",
+  "server": {
+    "address": "127.0.0.1:7233",
+    "auth": "local-dev",
+    "namespace": "default",
+    "task_queue": "spe-local-live"
+  },
+  "trust": {
+    "audience": "spe-local-live",
+    "registry": "trust/issuers.json",
+    "revocations": "trust/revocations.json"
+  },
+  "models": {
+    "shared_provider": "subscription",
+    "providers": {
+      "subscription": {
+        "transport": "codex",
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "xhigh",
+        "service_tier": "priority",
+        "max_input_bytes": 60000,
+        "max_input_tokens": 120000,
+        "max_output_tokens": 4096
+      }
+    },
+    "roles": {
+      "desk_analyst": {
+        "primary": "subscription"
+      },
+      "reviewer": {
+        "primary": "subscription"
+      },
+      "buyer_scout": {
+        "primary": "subscription"
+      },
+      "capability_scout": {
+        "primary": "subscription"
+      },
+      "market_transfer_scout": {
+        "primary": "subscription"
+      },
+      "synthesis_editor": {
+        "primary": "subscription"
+      },
+      "challenger": {
+        "primary": "subscription"
+      },
+      "plan_writer": {
+        "primary": "subscription"
+      }
+    }
+  },
+  "budget": {
+    "stage_tokens": 600000,
+    "monthly_tokens": 6000000
+  },
+  "live_models": true,
+  "temporal_ui_base": "http://localhost:8233",
+  "admissions": [],
+  "truth": {
+    "inbox": "operator-inbox",
+    "operator": "owner",
+    "key_id": "owner-local-1",
+    "sign_with": [
+      "scripts/sign_local.sh"
+    ]
+  }
+}

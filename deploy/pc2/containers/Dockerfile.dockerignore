@@ -1,0 +1,2 @@
+# Only build.py supplies image inputs; a checkout-root build must carry no project files.
+**

@@ -1,0 +1,149 @@
+{
+  "synthetic": true,
+  "edition": {
+    "version": "w1-w2-offline/1",
+    "parent": null,
+    "as_of": "2026-11-23T09:00:00Z",
+    "valid_until": "2026-11-24T00:00:00Z",
+    "claims": {
+      "caption-repeat": {
+        "domain": "livepeer",
+        "status": "disputed",
+        "value": "paid_repeat_disputed",
+        "evidence": [
+          {
+            "locator": "synthetic://caption-summary",
+            "origin": "caption-summary",
+            "revision": "fixture-1",
+            "content": "Two repeat jobs labelled buyer paid; settlement absent",
+            "sha256": "3b6a3346546db5bb31ef010b020bac6a0c0a047237d598686c7831a89608862b",
+            "published_at": "2026-11-23T09:00:00Z",
+            "learned_at": "2026-11-23T09:00:00Z"
+          }
+        ]
+      },
+      "funding": {
+        "domain": "markets",
+        "status": "unknown",
+        "value": "funding_unknown",
+        "evidence": [
+          {
+            "locator": "synthetic://funding-coverage",
+            "origin": "funding-coverage",
+            "revision": "fixture-1",
+            "content": "No dated spendable balance supplied",
+            "sha256": "fb0e8768bb87fce6bafea8b488b143c19619e6cc8aa38b9c446e814fceabc920",
+            "published_at": "2026-11-23T09:00:00Z",
+            "learned_at": "2026-11-23T09:00:00Z"
+          }
+        ]
+      },
+      "interface": {
+        "domain": "technology",
+        "status": "supported",
+        "value": "documented_only",
+        "evidence": [
+          {
+            "locator": "synthetic://interface",
+            "origin": "interface",
+            "revision": "fixture-1",
+            "content": "Documented caption interface; not measured demand",
+            "sha256": "3a9155969e20ec95b2e9b59882571e499116b1b615c3ad04e7b9898fc3912bfb",
+            "published_at": "2026-11-23T09:00:00Z",
+            "learned_at": "2026-11-23T09:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "world": "95d156324d788ea5bda6764cb3cfc196af650dbad7a3700650f14879410adffb",
+    "mandate": {
+      "as_of": "2026-11-23T09:00:00Z",
+      "valid_until": "2026-11-24T00:00:00Z",
+      "goal": "incremental unsubsidized demand",
+      "questions": [
+        "Which small test discriminates demand?",
+        "Is funding verified?"
+      ],
+      "id": "mandate-fixture",
+      "revision": "1"
+    },
+    "registry": {
+      "as_of": "2026-11-23T09:00:00Z",
+      "valid_until": "2026-11-24T00:00:00Z",
+      "programs": [
+        {
+          "id": "synthetic-WEAVE",
+          "rules": "operator/tool/application levers",
+          "eligibility": "unverified",
+          "funding_status": "unknown",
+          "available_amount": null,
+          "verification_locator": null,
+          "evidence": [
+            {
+              "locator": "synthetic://funding-coverage",
+              "origin": "funding-coverage",
+              "revision": "fixture-1",
+              "content": "No dated spendable balance supplied",
+              "sha256": "fb0e8768bb87fce6bafea8b488b143c19619e6cc8aa38b9c446e814fceabc920",
+              "published_at": "2026-11-23T09:00:00Z",
+              "learned_at": "2026-11-23T09:00:00Z"
+            }
+          ]
+        }
+      ],
+      "id": "registry-fixture",
+      "revision": "1"
+    },
+    "outcomes": {
+      "as_of": "2026-11-23T09:00:00Z",
+      "valid_until": "2026-11-24T00:00:00Z",
+      "items": [
+        {
+          "candidate": "older-caption-idea",
+          "outcome": "no measured buyer result",
+          "revisit_trigger": "settlement and full cohort evidence"
+        }
+      ],
+      "id": "outcomes-fixture",
+      "revision": "1"
+    },
+    "context": {
+      "task_id": "ef04d5a4-bab0-47ab-bbbe-1f31ea90ca4f",
+      "revision_id": "59e0367a-3e33-4f88-be01-9152ba6fbc3e",
+      "version": "w1-w2-offline/1",
+      "operation_id": "synthetic-caption-case",
+      "cutoff": "2026-11-23T09:00:00Z"
+    },
+    "pins": {
+      "world": "95d156324d788ea5bda6764cb3cfc196af650dbad7a3700650f14879410adffb",
+      "mandate": "eedd72d80f329dd2fdf40d1907d3f9a35f6a95730dd82338495f85a48796e187",
+      "registry": "5515d19e2c8c60b676e56d5bff0f4132b9dbd5bf1fdf4c08a2705cdf18de9bf1",
+      "outcomes": "29886586b0631d14310e4f0d47c84c3713df417c31a8f9f50d0e98958c0d6e75"
+    }
+  },
+  "candidates": [
+    {
+      "id": "captions",
+      "version": 1,
+      "claims": [
+        "caption-repeat"
+      ]
+    },
+    {
+      "id": "funded-tool",
+      "version": 1,
+      "claims": [
+        "funding"
+      ]
+    },
+    {
+      "id": "independent-no-incentive",
+      "version": 1,
+      "claims": [
+        "interface"
+      ]
+    }
+  ]
+}

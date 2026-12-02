@@ -1,0 +1,71 @@
+{
+  "entries": [
+    {
+      "input_digest": "64fded1c6e95a6f704006958d3896e878c3c34f142cbd50772cc4c4cfe4159e2",
+      "output": {
+        "result": {
+          "coverage": {
+            "missing": [],
+            "scope": "market_competitor",
+            "status": "complete"
+          },
+          "desk": "market_competitor",
+          "fact_ids": []
+        },
+        "returns": []
+      },
+      "role": "desk_analyst",
+      "slot": "primary",
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "state": "measured"
+      }
+    },
+    {
+      "input_digest": "6cfec365c37f302f362c0a2cd7ebb82b28df9929aa5d9ffb14458c7c0e98768c",
+      "output": {
+        "result": {
+          "coverage": {
+            "missing": [],
+            "scope": "world_technology",
+            "status": "complete"
+          },
+          "desk": "world_technology",
+          "fact_ids": []
+        },
+        "returns": []
+      },
+      "role": "desk_analyst",
+      "slot": "primary",
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "state": "measured"
+      }
+    },
+    {
+      "input_digest": "ca5d8758553caa7aa4f5f4229c6993dfa064410161d5a4c35135fb401b603789",
+      "output": {
+        "result": {
+          "coverage": {
+            "missing": [],
+            "scope": "livepeer",
+            "status": "complete"
+          },
+          "desk": "livepeer",
+          "fact_ids": []
+        },
+        "returns": []
+      },
+      "role": "desk_analyst",
+      "slot": "primary",
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "state": "measured"
+      }
+    }
+  ],
+  "schema": "spe.ab.model.v1"
+}

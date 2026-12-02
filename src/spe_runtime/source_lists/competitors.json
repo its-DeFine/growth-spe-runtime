@@ -1,0 +1,132 @@
+[
+  {
+    "id": "venice",
+    "desk": "market_competitor",
+    "url": "https://api.venice.ai/api/v1/models?type=image",
+    "kind": "json",
+    "what_to_watch": "Compare image generation prices and availability with your own offer.",
+    "max_items": 12,
+    "parser": "venice_models"
+  },
+  {
+    "id": "bittensor",
+    "desk": "market_competitor",
+    "url": "https://api.github.com/repos/RaoFoundation/bittensor/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Track Bittensor SDK changes that affect competing compute providers.",
+    "max_items": 2
+  },
+  {
+    "id": "akash",
+    "desk": "market_competitor",
+    "url": "https://api.github.com/repos/akash-network/provider/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Check Akash provider upgrades and GPU support.",
+    "max_items": 2
+  },
+  {
+    "id": "ionet",
+    "desk": "market_competitor",
+    "url": "https://api.github.com/repos/ionet-official/io_launch_binaries/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Compare io.net worker setup and GPU eligibility changes.",
+    "max_items": 2
+  },
+  {
+    "id": "render",
+    "desk": "market_competitor",
+    "url": "https://medium.com/feed/render-token",
+    "kind": "rss",
+    "what_to_watch": "Check new rendering workflows and operator requirements.",
+    "max_items": 2
+  },
+  {
+    "id": "aethir",
+    "desk": "market_competitor",
+    "url": "https://aethir.com/blog",
+    "kind": "html_text",
+    "what_to_watch": "Track Aethir compute supply and operator incentives.",
+    "max_items": 2,
+    "parser": "aethir_articles"
+  },
+  {
+    "id": "nosana",
+    "desk": "market_competitor",
+    "url": "https://api.github.com/repos/nosana-ci/nosana-node/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Track changes to the Nosana inference node.",
+    "max_items": 2
+  },
+  {
+    "id": "lambda",
+    "desk": "market_competitor",
+    "url": "https://lambda.com/pricing",
+    "kind": "html_text",
+    "what_to_watch": "Compare quoted GPU-hour prices at the same rental term and GPU count.",
+    "max_items": 8,
+    "parser": "lambda_prices"
+  },
+  {
+    "id": "runpod",
+    "desk": "market_competitor",
+    "url": "https://www.runpod.io/blog/rss.xml",
+    "kind": "rss",
+    "what_to_watch": "Compare RunPod deployments, hardware and inference offers.",
+    "max_items": 2
+  },
+  {
+    "id": "coreweave",
+    "desk": "market_competitor",
+    "url": "https://www.coreweave.com/blog/rss.xml",
+    "kind": "rss",
+    "what_to_watch": "Track GPU capacity and inference service launches.",
+    "max_items": 2,
+    "review_category": "Competitor news"
+  },
+  {
+    "id": "together",
+    "desk": "market_competitor",
+    "url": "https://www.together.ai/blog/rss.xml",
+    "kind": "rss",
+    "what_to_watch": "Compare new open-model inference capabilities.",
+    "max_items": 2,
+    "review_category": "Competitor news"
+  },
+  {
+    "id": "fal",
+    "desk": "market_competitor",
+    "url": "https://blog.fal.ai/rss/",
+    "kind": "rss",
+    "what_to_watch": "Compare image and video generation models and speed.",
+    "max_items": 2,
+    "review_category": "Competitor news"
+  },
+  {
+    "id": "replicate",
+    "desk": "market_competitor",
+    "url": "https://replicate.com/blog/rss",
+    "kind": "rss",
+    "what_to_watch": "Check which model alternatives customers can buy.",
+    "max_items": 2,
+    "review_category": "Competitor news"
+  },
+  {
+    "id": "akash-news",
+    "desk": "market_competitor",
+    "url": "https://akash.network/blog/",
+    "kind": "html_text",
+    "what_to_watch": "Compare Akash’s published GPU-hour market design, provider incentives and network changes. Company announcements need independent confirmation.",
+    "max_items": 3,
+    "review_category": "Competitor news",
+    "parser": "dated_blog_cards"
+  },
+  {
+    "id": "coreweave-news",
+    "desk": "market_competitor",
+    "url": "https://investors.coreweave.com/rss/pressrelease.aspx",
+    "kind": "rss",
+    "what_to_watch": "Read CoreWeave’s investor disclosures for signed compute agreements, pricing and capacity. Attribute company claims to CoreWeave.",
+    "max_items": 4,
+    "review_category": "Competitor news"
+  }
+]
