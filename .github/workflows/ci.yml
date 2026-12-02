@@ -17,6 +17,8 @@ jobs:
     services:
       phoenix:
         image: arizephoenix/phoenix@sha256:431274c2e151c0341a3bb44e2c7381a9c2115f744bd57fd9b2ecee0c58299eab # 22.1.0
+        env:
+          PHOENIX_ENABLE_AUTH: 'false'
         ports:
           - '127.0.0.1:6006:6006'
     env:
