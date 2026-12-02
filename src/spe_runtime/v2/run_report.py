@@ -201,6 +201,67 @@ def ordered_stages(stages):
     return [(stage, stages[stage]) for stage in ("knowledge", "opportunity", "plan") if stage in stages]
 
 
+def yt_budget_lines(content, funding_pin, at=None):
+    from .yt_funding import WalletFunding
+
+    funding = content.get(funding_pin, WalletFunding)
+    observed = funding.as_of.strftime("%Y-%m-%d %H:%M UTC")
+    if funding.basis != "matured_net_interest":
+        return [f"The observation from {observed} valued open YTs. It did not measure matured payouts."]
+    if funding.budget_usd is None:
+        lines = [f"The check at {observed} was incomplete. The total available from matured YTs is unknown."]
+        if funding.verified_matured_usd is not None:
+            lines.append(f"Verified portion of matured payouts: ${funding.verified_matured_usd:,.2f}.")
+    elif funding.planning_cap(at or funding.as_of) is None:
+        lines = [(f"The wallet had ${funding.budget_usd:,.2f} in claimable matured payouts at {observed}. "
+                  "This observation expired before planning. A fresh check is needed to set the budget.")]
+    else:
+        lines = [f"Available to claim at {observed}: ${funding.budget_usd:,.2f} from matured YTs."]
+    if scenario := funding.early_claim:
+        if scenario.accrued_open_usd is not None:
+            lines.append(f"Optional early claim on open YTs: ${scenario.accrued_open_usd:,.2f} "
+                         "earned so far, before transaction costs. You retain the YTs.")
+        if scenario.single_transaction_verified:
+            lines.append("A read-only simulation verified one transaction for the open positions. "
+                         "The claim pays tokens. Dollar figures show their estimated value.")
+        elif scenario.status != "no_open_positions":
+            lines.append("One transaction covering all open positions could not be verified.")
+        if scenario.fee_usd is not None and scenario.accrued_open_usd is not None:
+            net = scenario.accrued_open_usd - scenario.fee_usd
+            lines.append(f"Estimated transaction cost: ${scenario.fee_usd:,.2f}. Estimated net: ${net:,.2f}.")
+        if scenario.remaining_to_maturity_usd is not None:
+            lines.append(f"Taking the early claim would leave an estimated ${scenario.remaining_to_maturity_usd:,.2f} "
+                         "in additional earnings through the current maturities.")
+        lines.append(scenario.basis)
+    assumptions = []
+    for position in sorted(funding.positions, key=lambda p: (p.maturity, p.chain, p.symbol)):
+        maturity = position.maturity.strftime("%Y-%m-%d")
+        row = f"{position.symbol} ({position.chain})"
+        if position.maturity <= funding.as_of:
+            due = position.matured_proceeds_usd
+            row += f" · matured {maturity}."
+            row += " Payout unknown." if due is None else f" Still claimable: ${due:,.2f}."
+        else:
+            expected = position.expected_maturity_usd
+            row += f" · matures {maturity}."
+            row += " Payout estimate unavailable." if expected is None else f" Estimated payout then: ${expected:,.2f}."
+            if position.remaining_yield_usd is not None:
+                row += f" After an early claim, estimated additional earnings by that date: ${position.remaining_yield_usd:,.2f}."
+            if position.replacement_estimate_usd is not None:
+                term = "listed next term" if position.replacement_kind == "listed" else "modeled next term"
+                row += f" If the principal is reinvested, the {term} could pay ${position.replacement_estimate_usd:,.2f}"
+                row += f" at its maturity on {position.replacement_maturity:%Y-%m-%d}." if position.replacement_maturity else "."
+            else:
+                row += " Next-term payout estimate unavailable."
+            if position.replacement_basis not in assumptions:
+                assumptions.append(position.replacement_basis)
+        lines.append(row)
+    lines.extend(assumptions)
+    lines.extend(funding.issues)
+    lines.append(funding.coverage)
+    return lines
+
+
 def sections_for(stages, *, preview_config=None):
     sections = []
     edition = stages.get("knowledge", {})
@@ -218,6 +279,10 @@ def sections_for(stages, *, preview_config=None):
         summary.append("This run did not produce an edition.")
     summary.extend(f"{label(stage)}: {row['phase'].replace('_', ' ')}." for stage, row in ordered_stages(stages))
     sections.append(("What changed", summary, []))
+
+    funding = stages.get("opportunity", {}).get("yt_funding") or stages.get("plan", {}).get("yt_funding")
+    if funding:
+        sections.append(("YT planning budget", funding, []))
 
     decisions = []
     evidence = []

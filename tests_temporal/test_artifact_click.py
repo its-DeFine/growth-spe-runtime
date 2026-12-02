@@ -88,6 +88,54 @@ def test_artifact_items_pin_explicit_post_and_retain_edited_choices(book, stage)
         book.record.assert_awaited_once_with('reject', None, None)
 
 
+def test_review_and_saved_report_show_the_same_wallet_budget(book):
+    from spe_runtime.v2.run_report import RunReports, stage_snapshot, yt_budget_lines
+    from spe_runtime.v2.yt_funding import WalletFunding
+
+    value = WalletFunding.model_validate_json(json.dumps({
+        'as_of': '2026-11-01T12:00:00Z', 'status': 'complete', 'budget_usd': '7.00',
+        'basis': 'matured_net_interest', 'verified_matured_usd': '7.00',
+        'coverage': 'Ethereum and Arbitrum', 'issues': [],
+        'early_claim': {
+            'status': 'verified', 'accrued_open_usd': '2.00', 'remaining_to_maturity_usd': '9.00',
+            'fee_usd': '0.25', 'single_transaction_verified': True, 'basis': 'Synthetic read-only simulation.',
+        },
+        'positions': [{
+            'chain': 'Ethereum', 'symbol': 'YT-TEST', 'maturity': '2026-12-01T00:00:00Z',
+            'quantity': '100', 'unit_mark_usd': '0.42', 'mark_usd': '42.00',
+            'expected_maturity_usd': '11.00', 'remaining_yield_usd': '9.00',
+            'replacement_symbol': 'YT-TEST-2', 'replacement_maturity': '2027-03-01T00:00:00Z',
+            'replacement_estimate_usd': '15.00', 'replacement_basis': 'Assumes the same principal.',
+        }, {
+            'chain': 'Ethereum', 'symbol': 'YT-PAST', 'maturity': '2026-10-01T00:00:00Z',
+            'quantity': '50', 'unit_mark_usd': '0', 'mark_usd': '0', 'matured_proceeds_usd': '7.00',
+            'replacement_basis': 'Matured.',
+        }],
+    }))
+    book.admission.kind = 'opportunity'
+    book.admission.context = SimpleNamespace(cutoff=value.as_of)
+    ref = book.admission.yt_funding = book.runtime.content.put('yt-funding', value)
+    with serve(book) as client:
+        form = client.get('').raise_for_status().text
+    stage = stage_snapshot('opportunity', {}, book.runtime.content)
+    stage['yt_funding'] = yt_budget_lines(book.runtime.content, ref)
+    report = RunReports(book.runtime.state).write('test', 'test', 'opportunity', 'completed', stage)
+    for text in (form, (report / 'report.html').read_text(), (report / 'report.md').read_text()):
+        assert all(s in text for s in ('YT planning budget', '$7.00 from matured YTs', 'matures 2026-12-01',
+                                       'Still claimable: $7.00', 'Estimated payout then: $11.00',
+                                       'next term could pay $15.00', '2027-03-01', 'same principal',
+                                       '$2.00 earned so far', 'one transaction', 'Estimated net: $1.75',
+                                       '$9.00 in additional earnings', 'by that date: $9.00'))
+        assert '$42.00' not in text
+    legacy = value.model_copy(update={'basis': 'legacy_sale_marks', 'budget_usd': value.positions[0].mark_usd,
+                                      'verified_matured_usd': None, 'early_claim': None})
+    book.admission.yt_funding = book.runtime.content.put('yt-funding', legacy)
+    with serve(book) as client:
+        legacy_form = client.get('').raise_for_status().text
+    assert 'did not measure matured payouts' in legacy_form
+    assert 'Available to claim' not in legacy_form
+
+
 def test_artifact_plan_shows_the_pinned_plan_and_decides_the_whole_plan(book):
     ref = book.subject.model_dump()
     draft = PlanDraft.model_validate_json(json.dumps({

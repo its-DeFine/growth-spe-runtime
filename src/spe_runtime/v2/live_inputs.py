@@ -41,8 +41,8 @@ from .qualified_worker import (
     private_dir,
     write_immutable,
 )
-from .review_authority import SignedReviewReceipt
 from .research_notebook import WorkingContext
+from .review_authority import SignedReviewReceipt
 from .routes import FinalReviewOutcome
 from .source_duplicates import check_source_duplicates
 from .source_selection import is_archived_preproposal
@@ -262,7 +262,7 @@ def stage_fields(previous, kind):
     }
 
 
-def opportunity(content, admitted, result, projections):
+def opportunity(content, admitted, result, projections, *, yt_funding=None):
     decision = result.get("edition_decision")
     if (
         not decision
@@ -281,6 +281,14 @@ def opportunity(content, admitted, result, projections):
     charter = content.put("charter", draft.charter)
     fields = stage_fields(admitted, "opportunity")
     ctx = fields["context"]
+    planning_time = datetime.now(UTC)
+    funding = None
+    if yt_funding is not None:
+        from .yt_funding import WalletFunding
+        funding = content.get(yt_funding, WalletFunding)
+        # This stage learns its funding after Knowledge closed. Keep the signed world's original date.
+        ctx = ctx.model_copy(update={"cutoff": planning_time, "learned_cutoff": planning_time})
+        fields["context"] = ctx
     until = ctx.cutoff + timedelta(days=1)
     goals = [g.words for g in draft.charter.goals]
     mandate = Mandate(
@@ -292,52 +300,63 @@ def opportunity(content, admitted, result, projections):
     )
     registry = Registry(pin=pin("admitted-programs", []), programs=[], as_of=ctx.cutoff, expires=until)
     outcomes = Outcomes(pin=pin("admitted-outcomes", []), items=[], as_of=ctx.cutoff)
-    world = World(edition=artifact.pin, parent=draft.parent, review=artifact.review, as_of=ctx.cutoff)
+    world = World(edition=artifact.pin, parent=draft.parent, review=artifact.review, as_of=admitted.context.cutoff)
     inputs = {"context": ctx, "world": world, "mandate": mandate, "registry": registry, "outcomes": outcomes}
     bundle = Bundle(
         schema="spe.bundle.v1",
         **inputs,
         bundle_digest=digest({k: v.model_dump(mode="json") for k, v in inputs.items()}),
     )
-    planning_time = datetime.now(UTC)
-    budgets = {p: f for p, f in facts.items() if f.slot == "spe.budget.approved"
-               and (not f.treasury or f.as_of <= planning_time < f.treasury.until)}
-    budget_ref = projections.get("budget_fact_id")
-    budget_pin = next(
-        (p for p, f in budgets.items() if f.fact_id == budget_ref), None
-    )
-    if budget_ref and not budget_pin:
-        omitted = False
-        if decision.decision == FinalReviewOutcome.CHANGE:
-            envelope = content.get(artifact.review, SignedReviewReceipt)
-            original = content.get(envelope.receipt.subject, EditionDraft)
-            omitted = any(f.fact_id == budget_ref and f.slot == "spe.budget.approved"
-                          for p in original.facts if (f := content.get(p, Fact)).status == "supported")
-        if not omitted:
-            raise ValueError("The supplied budget fact is absent from the signed edition")
-    if not budget_ref:
-        signed_budgets = [p for p, f in budgets.items() if f.treasury and f.provenance == "operator_stated"]
-        budget_pin = max(signed_budgets, key=lambda p: (budgets[p].as_of, p.id), default=None)
-    currency = projections.get("budget_currency")
-    if budget_pin and (terms := budgets[budget_pin].treasury):
-        if currency and currency != terms.unit:
-            raise ValueError("The planning currency differs from the signed budget")
-        currency = terms.unit
+    if funding is not None:
+        # Only observed, still-available proceeds from matured YTs set the cap.
+        # An unrelated YT reaching maturity neither spends nor increases these proceeds.
+        budget_ref = yt_funding
+        budget = funding.planning_cap(planning_time)
+        expiry = None
+        currency = "USD" if budget is not None else None
+    else:
+        budgets = {p: f for p, f in facts.items() if f.slot == "spe.budget.approved"
+                   and (not f.treasury or f.as_of <= planning_time < f.treasury.until)}
+        budget_ref = projections.get("budget_fact_id")
+        budget_pin = next(
+            (p for p, f in budgets.items() if f.fact_id == budget_ref), None
+        )
+        if budget_ref and not budget_pin:
+            omitted = False
+            if decision.decision == FinalReviewOutcome.CHANGE:
+                envelope = content.get(artifact.review, SignedReviewReceipt)
+                original = content.get(envelope.receipt.subject, EditionDraft)
+                omitted = any(f.fact_id == budget_ref and f.slot == "spe.budget.approved"
+                              for p in original.facts if (f := content.get(p, Fact)).status == "supported")
+            if not omitted:
+                raise ValueError("The supplied budget fact is absent from the signed edition")
+        if not budget_ref:
+            signed_budgets = [p for p, f in budgets.items() if f.treasury and f.provenance == "operator_stated"]
+            budget_pin = max(signed_budgets, key=lambda p: (budgets[p].as_of, p.id), default=None)
+        currency = projections.get("budget_currency")
+        if budget_pin and (terms := budgets[budget_pin].treasury):
+            if currency and currency != terms.unit:
+                raise ValueError("The planning currency differs from the signed budget")
+            currency = terms.unit
+        budget_ref = budget_pin or pin("budget-unknown", None)
+        budget = Decimal(facts[budget_pin].value) if budget_pin else None
+        expiry = facts[budget_pin].treasury.until if budget_pin and facts[budget_pin].treasury else None
+        currency = currency if budget_pin else None
     edition = EditionInputs(
         edition=artifact.pin,
         charter_ref=charter,
         goal_ids=tuple(g.id for g in draft.charter.goals),
         limit_ids=tuple(r.id for r in draft.charter.red_lines),
-        budget_until=facts[budget_pin].treasury.until if budget_pin and facts[budget_pin].treasury else None,
+        budget_until=expiry,
         offer_evidence=None if "ideas" in projections or "actions" in projections else {
             p.id: f.value for p, f in facts.items() if f.provenance == "operator_stated"
             and is_truth(f) and truth_is_current(f, planning_time) and "total_usd" in f.value
         },
         supported_facts=tuple(facts),
         fact_text={p.id: str(f.value) for p, f in facts.items()},
-        budget=Decimal(facts[budget_pin].value) if budget_pin else None,
-        budget_currency=currency if budget_pin else None,
-        budget_ref=budget_pin or pin("budget-unknown", None),
+        budget=budget,
+        budget_currency=currency,
+        budget_ref=budget_ref,
     )
     # Local research constraints. These are not claims about the current official incentive programs.
     rules = DatedRules(
@@ -347,21 +366,26 @@ def opportunity(content, admitted, result, projections):
                 id="local-scope-" + lever,
                 date=ctx.cutoff.date(),
                 lever=lever,
-                text="Private research only. No funding, eligibility or deployment is verified by this run.",
+                text=("Private research only. Matured YT proceeds can inform planning. A grant or payment "
+                      "requires separate approval." if funding is not None else
+                      "Private research only. No funding, eligibility or deployment is verified by this run."),
             )
             for lever in sorted(LEVERS)
         ),
     )
     ideas = {k: IdeaInputs.model_validate_json(canonical(v)) for k, v in projections.get("ideas", {}).items()}
-    return OpportunityAdmission(**fields, bundle=bundle, edition=edition, ideas=ideas, rules=rules)
+    return OpportunityAdmission(**fields, bundle=bundle, edition=edition, ideas=ideas, rules=rules, yt_funding=yt_funding)
 
 
 def plan(content, admitted, result, projections):
     if not result.get("committed_digest") or result.get("decision") not in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE):
         raise ValueError("Opportunity ended without a signed approval")
+    bundle_input = admitted.bundle.model_dump(mode="json", by_alias=True)
+    input_digest = digest({"bundle": bundle_input, "yt_funding": admitted.yt_funding.sha256}
+                          if admitted.yt_funding is not None else bundle_input)
     source = CompletedOpportunity(
         cycle_id=admitted.cycle_id,
-        input_digest=digest(admitted.bundle.model_dump(mode="json", by_alias=True)),
+        input_digest=input_digest,
         edition=admitted.bundle.world.edition,
         charter_ref=admitted.edition.charter_ref,
         ideas={item.idea.id: item.idea for item in result["shortlist"]},
@@ -385,4 +409,4 @@ def plan(content, admitted, result, projections):
         reviewed_body=result["draft_body"],
         actions=actions,
     )
-    return PlanAdmission(**stage_fields(admitted, "plan"), source=PlanSource(**vars(source)))
+    return PlanAdmission(**stage_fields(admitted, "plan"), source=PlanSource(**vars(source)), yt_funding=admitted.yt_funding)

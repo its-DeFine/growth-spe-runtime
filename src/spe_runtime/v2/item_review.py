@@ -199,10 +199,11 @@ def review_subject(admission, state):
 def check_proposed_selection(admission, body, keep):
     proposed = body.get("proposed_terms", {})
     chosen = [proposed[k] for k in keep if k in proposed and body["routes"][k] == "good"]
+    priced = ([case for case in body["cases"] if case["idea_id"] in keep]
+              if getattr(admission, "yt_funding", None) else chosen)
+    if priced and (admission.edition.budget is None or sum(Decimal(row["cost"]) for row in priced) > admission.edition.budget):
+        raise ValueError("Selected proposals exceed the planning budget. Keep a smaller selection.")
     if chosen:
-        cost = sum(Decimal(row["cost"]) for row in chosen)
-        if cost > admission.edition.budget:
-            raise ValueError("Selected proposals exceed the signed budget. Keep a smaller selection.")
         offers = [row["offer_ref"]["sha256"] for row in chosen]
         if len(offers) != len(set(offers)):
             raise ValueError("Two selected proposals use the same signed offer. Choose one.")

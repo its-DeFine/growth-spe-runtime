@@ -9,8 +9,9 @@ from typing import Literal
 from pydantic import Field
 
 from ..contracts import digest
-from .execution import ActivityContext as Runtime, Workload
 from .contracts import ID, Closed, Context, Gap, NonNegDecimal, Pin, Time
+from .execution import ActivityContext as Runtime
+from .execution import Workload
 from .interfaces import (
     CaseForSuccess,
     ChallengeRecord,

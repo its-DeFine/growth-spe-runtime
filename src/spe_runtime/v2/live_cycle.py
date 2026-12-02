@@ -116,6 +116,31 @@ def admit(root, config, current, manifest):
     return key
 
 
+def freeze_yt_funding(root, state, current, content):
+    """Read the opted-in wallet once, including an incomplete observation on a failed read."""
+    from .contracts import Pin
+    from .yt_funding import WalletFunding, read_wallet_funding
+
+    if current.get("yt_funding"):
+        ref = Pin.model_validate(current["yt_funding"])
+        content.get(ref, WalletFunding)
+        return ref
+    try:
+        wallet = (root / "yt-receiving-wallet.txt").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        observed = WalletFunding(as_of=datetime.now(UTC), basis="matured_net_interest",
+                                 status="incomplete", budget_usd=None, positions=(),
+                                 coverage="unavailable", issues=("Private receiving-wallet setting could not be read.",))
+    else:
+        observed = read_wallet_funding(wallet)
+    ref = content.put("yt-funding", observed)
+    current["yt_funding"] = ref.model_dump(mode="json")
+    save(state / "current.json", current)
+    return ref
+
+
 def trace_settings():
     endpoint = "http://127.0.0.1:4318/v1/traces"
     try:
@@ -497,11 +522,14 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                         owner_review.preparing(kind)
                     # The owner can cite facts in the new edition while reviewing Knowledge.
                     # Freeze these terms with Opportunity so Plan and retries use the same inputs.
+                    content = edition_content(state)
                     if kind == "opportunity":
+                        funding = freeze_yt_funding(root, state, current, content)
                         projections = state / "planning.json"
                         current["planning"] = read(projections) if projections.exists() else {}
-                    build = opportunity if kind == "opportunity" else plan
-                    manifest = build(edition_content(state), previous, result, current["planning"])
+                        manifest = opportunity(content, previous, result, current["planning"], yt_funding=funding)
+                    else:
+                        manifest = plan(content, previous, result, current["planning"])
                     key = admit(root, config, current, manifest)
                 previous = load_admission(state, key)
                 active = root / "active.json"

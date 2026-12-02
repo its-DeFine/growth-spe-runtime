@@ -86,6 +86,7 @@ class KnowledgeAdmission(Admission):
 
 class OpportunityAdmission(Admission):
     kind: Literal["opportunity"]
+    yt_funding: Pin | None = Field(default=None, exclude_if=lambda pin: pin is None)
     bundle: Bundle
     rules: DatedRules
     edition: EditionInputs
@@ -114,6 +115,7 @@ class PlanSource(Closed):
 
 class PlanAdmission(Admission):
     kind: Literal["plan"]
+    yt_funding: Pin | None = Field(default=None, exclude_if=lambda pin: pin is None)
     source: PlanSource
     previous_input: Hash | None = None
 
@@ -306,6 +308,14 @@ class Runtime:
                 if row.get("status") == "true"]
 
     def workload(self, admission: Admission, workflow_id):
+        if isinstance(admission, (OpportunityAdmission, PlanAdmission)) and admission.yt_funding is not None:
+            from .yt_funding import WalletFunding
+            funding = self.content.get(admission.yt_funding, WalletFunding)
+            cap = funding.planning_cap(admission.context.cutoff)
+            saved = ((admission.edition.budget,) if isinstance(admission, OpportunityAdmission)
+                     else (case.budget for case in admission.source.cases))
+            if any(budget != cap for budget in saved):
+                raise ValueError("The admitted budget is not supported by the saved matured YT proceeds.")
         review = self.config.trust.verifier(self.root, self.journal.receipt_ledger(workflow_id + "/review"))
         model = self.ledger.scoped(workflow_id)
         if self.config.server.auth == "local-dev" and self.config.live_models:
@@ -442,6 +452,10 @@ class Runtime:
             request.kind, state, self.content, temporal=link,
             phoenix=phoenix_link(self.config.phoenix_trace_base, span.trace_id if span.is_valid else None),
         )
+        if funding := getattr(admission, "yt_funding", None):
+            from .run_report import yt_budget_lines
+
+            snapshot["yt_funding"] = yt_budget_lines(self.content, funding, admission.context.cutoff)
         if request.kind == "knowledge" and state.get("prior_edition"):
             source = {"prior_edition": state["artifact"].pin} if state.get("artifact") else state
             snapshot["truths"] = [row for row in operator_data(self.content, source, admission.context.cutoff)

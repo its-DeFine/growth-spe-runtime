@@ -38,7 +38,7 @@ from .native_workflow import SPEWorkflow
 from .qualified_worker import Runtime, deliver_review, private_dir, write_immutable
 from .receipt_verifier import HUMAN_TO_RECEIPT
 from .review_authority import SignedReviewReceipt
-from .run_report import replace_file, temporal_link
+from .run_report import replace_file, temporal_link, yt_budget_lines
 from .truth_loop import checked_note, scope_of
 
 MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
@@ -289,6 +289,11 @@ def review_page(book, data=None, error=""):
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
     parts.append(f'<p>Awaiting your decision · {escape(book.admission.kind.title())} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
+    if funding := getattr(book.admission, "yt_funding", None):
+        parts.append('<section><h2>YT planning budget</h2><ul>')
+        lines = yt_budget_lines(book.runtime.content, funding, book.admission.context.cutoff)
+        parts.extend(f'<li>{escape(line)}</li>' for line in lines)
+        parts.append('</ul></section>')
     if book.artifact_click:
         config = book.runtime.config
         history = temporal_link(config.temporal_ui_base, config.server.namespace,
