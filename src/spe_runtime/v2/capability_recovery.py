@@ -26,10 +26,8 @@ def prepare(runtime, step, *, scope, native_run, activity_id, admission_pin, cal
     # Preserve normal prompt shaping, routing and private feedback. Do not commit new
     # activity output into the closed run. Only the provider ledger records the physical send.
     restricted = copy(runtime)
-    billing = runtime.budget_port(manifest)
-    guarded = copy(billing)
-    guarded.ledger = copy(billing.ledger)
-    restricted.budget_port = lambda _admission: guarded
+    billing = runtime.budget_port(manifest, scope)
+    restricted.ledger = copy(runtime.ledger)
     result = []
 
     def only_original(actual_scope, role, request, *, call_id: str, slot, **budget_scope):
@@ -41,7 +39,7 @@ def prepare(runtime, step, *, scope, native_run, activity_id, admission_pin, cal
         return answer
 
     expected = (scope, "capability_scout", call_id, "primary")
-    guarded.ledger.call = only_original
+    restricted.ledger.call = only_original
     outcome = restricted.handler().execute(step, ctx)
     if len(result) != 1:
         raise ValueError("No confirmed replacement reply. Inspect the existing ledger before continuing.")

@@ -378,13 +378,17 @@ def test_budget_transition_preserves_both_retained_stages_and_holds(private_know
     from temporalio.exceptions import ApplicationError
     from test_providers import REQUEST, RecordedMeterAdapter
 
+    from spe_runtime.v2 import capability_recovery
     from spe_runtime.v2.edition_budget import token_status, transition
     from spe_runtime.v2.execution import ActivityContext
     from spe_runtime.v2.live_cycle import admit
     from spe_runtime.v2.live_inputs import knowledge_context, opportunity
     from spe_runtime.v2.model_port import AdapterNotConfigured, CostGateClosed
+    from spe_runtime.v2.native_state import encode
     from spe_runtime.v2.native_workflow import StepInput
+    from spe_runtime.v2.provider_ledger import ProviderLedger
     from spe_runtime.v2.provider_routing import ModelRouting
+    from spe_runtime.v2.qualified_worker import edition_workflows
 
     settings, first = private_knowledge_config
     config = json.loads(settings.read_bytes())
@@ -401,6 +405,7 @@ def test_budget_transition_preserves_both_retained_stages_and_holds(private_know
     stages = [admit(settings.parent, config, current, item) for item in (knowledge, second)]
     adapter = RecordedMeterAdapter()
     config.update(admissions=stages, models={**adapter.routing.model_dump(mode="json"), "shared_provider": "codex"})
+    config["models"]["roles"]["capability_scout"] = {"primary": "codex"}
     adapter.routing = ModelRouting.model_validate_json(json.dumps(config["models"]))
     settings.write_text(json.dumps(config))
     old = Runtime(settings, adapter=adapter)
@@ -464,6 +469,28 @@ def test_budget_transition_preserves_both_retained_stages_and_holds(private_know
     asyncio.run(restored.start(client, stages[1]))
     with pytest.raises(CostGateClosed, match="unresolved"):
         restored.budget_port(second).call("reviewer", REQUEST, call_id="unauthorized-new-call")
+    # Drive the captured step through Runtime.workload and its real, edition-bound ledger.
+    step = StepInput(stages[1], "opportunity", "capability_scout", encode(second.state()), encode(second.context))
+    scope = restored.workflow_id(second)
+    ident = "s13a:" + digest([second.context.run_id, "capability_scout", "opportunity", 1])
+    fingerprint = digest("unapproved replacement")
+    observed = []
+    real_call = ProviderLedger.call
+
+    def trace_call(ledger, actual_scope, role, request, **kwargs):
+        observed.append((ledger.edition_scopes, actual_scope, role, kwargs))
+        return real_call(ledger, actual_scope, role, request, **kwargs)
+
+    # This fixture starts after signed parent resolution. The ledger must still refuse a missing grant.
+    with monkeypatch.context() as m:
+        m.setattr(capability_recovery, "capability_admission", lambda *args: second)
+        m.setattr(ProviderLedger, "call", trace_call)
+        with pytest.raises(ValueError, match="No confirmed replacement reply"):
+            capability_recovery.prepare(restored, step, scope=scope, native_run="closed-fixture",
+                                        activity_id="14", admission_pin=stages[1], call_id=ident, fingerprint=fingerprint)
+    scopes = edition_workflows(restored.config.server.namespace, second.context, cycle)
+    assert observed == [(tuple(scopes.values()), scope, "capability_scout",
+                         {"call_id": ident, "slot": "primary", "require_replacement": fingerprint})]
     counts = token_status(proposed, cycle, now=now)
     assert counts["edition"] == {"cap": 1200, "measured": 104, "held": 544, "held_calls": 2, "unquantified_calls": 0, "remaining": 552}
     assert counts["month"] == {**counts["edition"], "cap": 2400, "remaining": 1752}
