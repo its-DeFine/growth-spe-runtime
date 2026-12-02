@@ -100,7 +100,10 @@ def test_recurring_ballot_freezes_feedback_and_requires_new_dated_evidence(tmp_p
             reason="Compare capex.",
             share=True,
         )
+        owner_note = "The fictional grower wants to compare sorting capacity."
+        notebook.save_note(3, scope="market", text=owner_note, mode="context")
         write(first)
+        assert calls[0]["owner_working_context_as_data"] == [{"scope": "market", "text": owner_note}]
         (article,) = WorldResearch.for_review(state, "first", scope).items
         assert (article.category, article.url, str(article.date)) == ("GPU market", url, "2026-11-28")
         assert "40 racks" in article.claim and article.relevance and article.limitation
@@ -127,7 +130,7 @@ def test_recurring_ballot_freezes_feedback_and_requires_new_dated_evidence(tmp_p
         request = {**calls[0], "candidates_as_data": [{**row, "excerpt": "Headline\n" + long_quote}]}
         assert not _ballot("first", scope, request, {"items": [{**valid, "quote": long_quote}]}).items
         notebook.save_source_update(
-            3,
+            4,
             text="New instruction applies to the next cycle.",
             share=True,
             review_topic="World technology desk",

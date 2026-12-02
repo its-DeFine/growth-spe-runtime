@@ -1,11 +1,12 @@
 """A recorded edition delta with both a new and a changed sourced fact."""
 
 from datetime import UTC, datetime
+from html import unescape
 from types import SimpleNamespace
 
 import pytest
 from test_qualified_worker import authority  # noqa: F401
-from test_reviewed_research import knowledge_review, research  # noqa: F401
+from test_reviewed_research import knowledge_gate, knowledge_review, research  # noqa: F401
 
 from spe_runtime.contracts import digest
 from spe_runtime.v2.contracts import Pin
@@ -20,11 +21,34 @@ def pin(name):
     return Pin(id=name, version="1", sha256=digest(name))
 
 
+def fictional_design():
+    return {
+        "beneficiary": "The fictional Kite Museum needs readable film captions.",
+        "constraint": "Its volunteer archivist lacks a test host.",
+        "exchange": "An archivist could compare samples. A host could review compatibility.",
+        "demand_path": "Recurring caption requests could generate inference jobs.",
+        "integration": "integration_needed", "basis": "Two fictional sample records.",
+        "conjecture": "Caption checks would repeat each month.", "continuity": "Renewals could cover hosting.",
+        "cost_and_risk": "Host hours and review time have no confirmed offer.",
+        "test_owner": "Proposed archive technician", "test_resources": "One existing clip and the worker's spec.",
+        "checkpoint": "After one comparison, count compatible formats.",
+        "mission_proposal": {
+            "contributor_role": "Archive volunteer", "contribution": "Compare one clip by hand.",
+            "completion_evidence": "A signed comparison sheet.", "reviewer_role": "Museum curator",
+            "reward_kind": "venture_participation", "reward_proposal": "Discuss a sample-review award.",
+            "instrument_name": "Kite units", "venture": "Fictional Kite Archive",
+            "governing_terms": "Fictional archive rules, revision 2, section 3",
+        },
+    }
+
+
 @pytest.mark.parametrize("stage", ["opportunity", "plan"])
-def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, knowledge_review, stage):  # noqa: F811
-    from spe_runtime.v2.interfaces import PlanDraft, ResearchTest, ScoutIdea
-    from spe_runtime.v2.live_inputs import opportunity
+def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, knowledge_review, stage, capsys):  # noqa: F811
+    from spe_runtime.v2.execution import ActivityContext
+    from spe_runtime.v2.interfaces import ResearchTest, ScoutIdea
+    from spe_runtime.v2.live_inputs import opportunity, plan
     from spe_runtime.v2.opportunity_triage import triage
+    from spe_runtime.v2.review_form import describe, plan_details
 
     runtime, manifest, record = knowledge_review
     packet = research()
@@ -35,16 +59,20 @@ def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, kn
     test = ResearchTest(lead_id=lead.id, hypothesis="Buyers renew captioning after free credits end.",
                         missing_evidence="A buyer must report their first paid renewal.",
                         free_test="Read three public event follow-ups.", stop_rule="Stop after three without a renewal.")
+    design = fictional_design()
     scout = ScoutIdea(idea=pin("caption-renewal"), evidence=(), world_digest=admitted.edition.edition.sha256,
-                      research_test=test)
+                      research_test=test, design=design if stage == "plan" else None)
     state = {**admitted.state(), "shortlist": (scout,)}
     state.update(triage(state, context=admitted.context, model_port=None, edition=admitted.edition, ideas={}))
     gap, = state["gaps"]
     if stage == "plan":
-        draft = PlanDraft(schema="spe.plan.v1", dated_at=STAMP, world_digest=scout.world_digest, goal_id=None,
-                          decision_line=(), unknown_slots=1, ideas=(), research=(gap,), rejected_count=0,
-                          rejection_reasons=(), limits=(), operator_fact_refs=())
-        state = {"draft": draft}
+        state.update(decision="approve", committed_digest=digest(state["draft_body"]))
+        manifest = plan(runtime.content, admitted, state, {})
+        writer = runtime.workload(manifest, "fictional-plan").steps["plan_writer"]
+        state = writer(manifest.state(), ActivityContext(manifest.context, "fixture", "fixture", "plan_writer"))
+        assert not state["owner_plan"] and not state["decision"]
+        draft = state["draft"]
+        assert draft.research == (gap,) and not draft.ideas
     snapshot = stage_snapshot(stage, state, runtime.content)
     report = RunReports(tmp_path).write("report-cycle", "fixture workflow", stage, "awaiting_review", snapshot)
     for name in ("report.html", "report.md"):
@@ -56,6 +84,17 @@ def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, kn
         assert "private-test-parameter" not in output
     assert "private-test-parameter" not in (report / "stages.json").read_text()
     if stage == "plan":
+        sealed = runtime.content.get(state["artifact"].pin, type(draft))
+        visible = plan_details(sealed).split("<details>", 1)[0]
+        describe(SimpleNamespace(admission=manifest, subject=state["artifact"].pin, pending={"run": "fiction"},
+                                 state=state, items={}), report)
+        outputs = (visible, capsys.readouterr().out, (report / "report.md").read_text(), (report / "report.html").read_text())
+        for output in outputs:
+            for text in [design["test_owner"], design["test_resources"], design["checkpoint"],
+                         design["cost_and_risk"], gap.expires.date().isoformat(),
+                         *[value for key, value in design["mission_proposal"].items() if key != "reward_kind"],
+                         "earned entitlement", "issuance"]:
+                assert text in unescape(output)
         assert snapshot["plans"] == [] and snapshot["research"] == [gap.model_dump(mode="json", by_alias=True)]
         assert "No plans recorded" not in (report / "report.md").read_text()
         ordinary_gap = gap.model_copy(update={"discriminator": "resources", "research_lead_id": None})
@@ -70,6 +109,22 @@ def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, kn
         snapshot = stage_snapshot(stage, empty, runtime.content)
         empty_report = RunReports(tmp_path).write("empty-cycle", "empty workflow", stage, "completed", snapshot)
         assert "This Opportunity draft contains no candidates." in (empty_report / "report.html").read_text()
+
+
+def test_mission_proposal_requires_venture_and_terms_without_creating_authority():
+    from pydantic import ValidationError
+
+    from spe_runtime.v2.contracts import PartnershipDesign
+
+    design = fictional_design()
+    mission = design["mission_proposal"]
+    for missing in ("venture", "governing_terms", "instrument_name", "reviewer_role", "completion_evidence"):
+        with pytest.raises(ValidationError):
+            PartnershipDesign.model_validate({**design, "mission_proposal": {k: v for k, v in mission.items() if k != missing}})
+    for invented in ("authorized_commitment", "earned_entitlement", "issuance"):
+        with pytest.raises(ValidationError):
+            PartnershipDesign.model_validate({**design, "mission_proposal": {**mission, invented: True}})
+    assert PartnershipDesign.model_validate(design).mission_proposal.venture == mission["venture"]
 
 
 def test_recorded_delta_names_the_desk_date_change_and_citation(tmp_path):

@@ -35,6 +35,9 @@ from .native_state import decode
 from .native_worker import make_worker
 from .native_workflow import SPEWorkflow
 from .opportunity_scouts import SCOUT_ROLES, SHORTLIST_NODE
+from .private_context import (
+    PROFILE, IncompleteContext, binding_path, bound_pin, external_location, freeze_packet, pinned_packet, route_identity,
+)
 from .provider_routing import RoutedAdapter
 from .qualified_worker import (
     Runtime,
@@ -60,6 +63,24 @@ COMPLETED_CYCLES = {"approved", "approved research plan", "no new opportunities"
 MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
 
 
+def scheduled_terminal(current):
+    finished = current.get("finished")
+    return finished in COMPLETED_CYCLES or (
+        finished in {"knowledge: rejected", "opportunity: rejected", "plan: rejected"}
+        and bool(current.get("rejection_receipt"))
+    )
+
+
+def rejection_receipt(runtime, workflow_id, kind, result):
+    decision = result["edition_decision"].model_dump() if kind == "knowledge" else result
+    if decision.get("approved_digest") is not None:
+        return None
+    for row in runtime.journal.receipt_ledger(workflow_id + "/review").records():
+        if row.receipt_id == decision.get("receipt_id") and row.envelope_digest == decision.get("receipt_digest"):
+            return row.receipt_id
+    return None
+
+
 class RunnerBusy(ValueError):
     pass
 
@@ -82,7 +103,7 @@ def save(path, data):
     replace_file(path, canonical(data))
 
 
-def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
+def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG, private_v1=False):
     path = state / "current.json"
     current = read(path) if path.exists() else {}
     if new and current and not current.get("finished"):
@@ -103,9 +124,46 @@ def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
             "cycle": now.strftime("live-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8],
             "started": now.isoformat(),
             "source_catalog": source_catalog,
+            **({"profile": PROFILE, "private_context_state": "incomplete_context"} if private_v1 else {}),
         }
         save(path, current)
     return current
+
+
+def bind_cycle_context(template, config, state, current):
+    """Under the runner lease, bind once before any collection, model call or owner action."""
+    external_location(template)
+    external_location(state)
+    content = edition_content(state)
+    journal = binding_path(state, current["cycle"])
+    try:
+        private_dir(journal.parent)
+        if journal.exists():
+            pin = bound_pin(journal, current["cycle"], config["models"], current.get("private_context"))
+            pinned_packet(content, pin)
+        elif "private_context" in current:
+            raise IncompleteContext("Incomplete context: the original cycle binding is unavailable.")
+        else:
+            location = config.get("private_context_file")
+            if not isinstance(location, str) or not location.strip():
+                raise IncompleteContext("Incomplete context: configure private_context_file for this v1 cycle.")
+            private_dir(state / "content")
+            routes = route_identity(config["models"])
+            pin = freeze_packet(content, template.parent / location)
+            binding = {"cycle": current["cycle"], "models": routes,
+                       "private_context": pin.model_dump(mode="json")}
+            write_immutable(journal, canonical(binding).encode())
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        changed = {**current, "private_context_state": "incomplete_context"}
+        if changed != current:
+            save(state / "current.json", changed)
+        if isinstance(error, IncompleteContext):
+            raise
+        raise IncompleteContext("Incomplete context: the private binding could not be recorded or verified.") from None
+    changed = {**current, "private_context_state": "bound", "private_context": pin.model_dump(mode="json")}
+    if current != changed:
+        current.update(changed)
+        save(state / "current.json", current)
 
 
 def prepare_cycle_draft(state, current, namespace):
@@ -196,9 +254,10 @@ def open_review_report(state, current, report, kind, run, binding):
     save(state / "current.json", current)
 
 
-async def wait_stage(runtime, handle, key, report, current, owner_review=None):
+async def wait_stage(runtime, handle, key, report, current, owner_review=None, *, open_report=True):
     result = asyncio.create_task(handle.result())
     last = None
+    query_failures = 0
     try:
         while not result.done():
             done, _ = await asyncio.wait({result}, timeout=2)
@@ -206,8 +265,15 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None):
                 break
             try:
                 gate = await handle.query(SPEWorkflow.pending, rpc_timeout=timedelta(seconds=5))
+                if gate and gate.token != last:
+                    values = decode(await handle.query(SPEWorkflow.state, rpc_timeout=timedelta(seconds=5)))
+                query_failures = 0
             except RPCError as exc:
-                if exc.status in (RPCStatusCode.DEADLINE_EXCEEDED, RPCStatusCode.FAILED_PRECONDITION):
+                # A query to a replaced poller can expire with CANCELLED on the loopback server.
+                query_failures += 1
+                if query_failures < 4 and exc.status in (
+                    RPCStatusCode.CANCELLED, RPCStatusCode.DEADLINE_EXCEEDED, RPCStatusCode.FAILED_PRECONDITION,
+                ):
                     continue
                 raise
             if gate and gate.token != last:
@@ -215,7 +281,6 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None):
                     raise ValueError(f"Unexpected pending input: {gate.channel}")
                 last = gate.token
                 path = report.parent / "pending-review.json"
-                values = decode(await handle.query(SPEWorkflow.state, rpc_timeout=timedelta(seconds=5)))
                 subject = (
                     values["artifact"].pin
                     if values.get("artifact")
@@ -249,7 +314,7 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None):
                         **gate.payload,
                     ),
                 )
-                if not owner_review:
+                if not owner_review and open_report:
                     open_review_report(runtime.state, current, report, kind, handle.result_run_id,
                                        gate.payload["binding_digest"])
                 if owner_review and owner_review.artifact_click:
@@ -376,12 +441,13 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
 
             def guidance():
                 notebook = Notebook(state, scope_of(config.server.namespace, context))
-                released = ({"discovery_version": 2, "feedback": notebook.discovery_feedback(cycle)}
-                            if discovery else notebook.model_context())
-                return {"cycle": cycle, "inventory": inventory, **released}
+                released = notebook.source_review_inputs(cycle, discovery=discovery)
+                return {"cycle": cycle, "inventory": inventory, **released,
+                        **({"private_context": current["private_context"]} if "private_context" in current else {})}
 
             inputs = frozen(db, step + "-inputs", guidance)
-            if inputs["cycle"] != cycle or inputs["inventory"] != inventory:
+            if (inputs["cycle"] != cycle or inputs["inventory"] != inventory
+                    or inputs.get("private_context") != current.get("private_context")):
                 raise ValueError("Saved source intake differs from the frozen source review inputs")
 
         def search(engine, query):
@@ -415,13 +481,16 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
             return response["hits"]
 
         def review():
+            packet = (pinned_packet(edition_content(state), inputs["private_context"])
+                      if "private_context" in inputs else None)
             port = ledger.scoped(scope)
             if discovery:
                 from .source_discovery import discover_sources
 
                 guided = inputs.get("discovery_version", 1) >= 2
                 result = discover_sources(port, cycle, snapshots, feedback=inputs["feedback"], search=search,
-                                          guided_planning=guided)
+                                          guided_planning=guided, working_context=inputs.get("working_context", ()),
+                                          private_context=packet)
                 if guided:
                     from itertools import zip_longest
                     from .public_search import read_discovery_lead
@@ -439,7 +508,8 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
                                          "gap": row["gap"], "query": row["query"], "why": hit["reason"]})
                     result["evidence"] = evidence
                 return result
-            selected = select_sources(port, cycle, snapshots, coaching=inputs["coaching"], context=inputs["hypotheses"])
+            selected = select_sources(port, cycle, snapshots, coaching=inputs["coaching"], context=inputs["hypotheses"],
+                                      working_context=inputs.get("working_context", ()), private_context=packet)
             selected["claim_coaching"] = [row for row in inputs["coaching"] if row["item_kind"] == "claim"]
             selected["checks"] = check_hypotheses(port, cycle, snapshots, inputs["hypotheses"])
             return selected
@@ -450,15 +520,29 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
 
 
 async def run_cycle(template, *, collect_only=False, select_sources_only=False, discover_sources_only=False, new=False,
-                    owner_review=None):
+                    owner_review=None, v1=False, expected_cycle=None):
     root = template.resolve().parent
     config = read(template)
+    required = v1 or "private_context_file" in config
+    if required:
+        external_location(template)
+        external_location(root / config["state_dir"])
     state = private_dir(root / config["state_dir"])
     server = Server.model_validate(config["server"])
     if server.auth != "local-dev":
         raise ValueError("The live runner requires the local Temporal development server")
     with runner_lease(state):
-        if select_sources_only or discover_sources_only:
+        if expected_cycle is not None:
+            if new or select_sources_only or discover_sources_only or collect_only or owner_review:
+                raise ValueError("A scheduled resume must run only its reserved cycle.")
+            current = read(state / "current.json")
+            if current["cycle"] != expected_cycle:
+                raise ValueError("The scheduled cycle is no longer current.")
+            if scheduled_terminal(current):
+                return
+            if current.get("finished"):
+                raise ValueError("The scheduled cycle stopped and needs inspection.")
+        elif select_sources_only or discover_sources_only:
             if new or collect_only or (select_sources_only and discover_sources_only):
                 raise ValueError("Choose one research step on the saved cycle, after collection")
             if not (state / "current.json").exists():
@@ -467,9 +551,15 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
         elif owner_review:
             # Keep the owner's exact reviewed intake. Ordinary scheduler runs may start a fresh one.
             current = read(state / "current.json")
-            owner_review.prepare(current)
         else:
-            current = load_cycle(state, new=new, source_catalog=config.get("source_catalog", DEFAULT_CATALOG))
+            current = load_cycle(state, new=new, source_catalog=config.get("source_catalog", DEFAULT_CATALOG),
+                                 private_v1=required)
+        if current.get("profile") == PROFILE:
+            bind_cycle_context(template, config, state, current)
+        elif required:
+            raise IncompleteContext("Incomplete context: this existing cycle predates v1. Use a separate private v1 state.")
+        if owner_review:
+            owner_review.prepare(current)
         cycle = current["cycle"]
         if not (select_sources_only or discover_sources_only):
             prepare_cycle_draft(state, current, server.namespace)
@@ -548,6 +638,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 operators,
                 Pin.model_validate(read(prior)) if prior.exists() else None,
                 selection=selection, source_catalog=catalog,
+                private_context=(Pin.model_validate(current["private_context"]) if "private_context" in current else None),
                 discovery_evidence=(discovery or {}).get("evidence", ()),
                 working_context=Notebook(state, scope_of(server.namespace, context)).working_context(),
             )
@@ -601,7 +692,8 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                             f"\nReport: {report}",
                             flush=True,
                         )
-                        result = await wait_stage(runtime, handle, key, report, current, owner_review)
+                        result = await wait_stage(runtime, handle, key, report, current, owner_review,
+                                                  open_report=expected_cycle is None)
                 counts = usage(runtime, handle.id)
                 print(f"{kind} model usage: {canonical(counts)}", flush=True)
                 outcome = result.get("decision")
@@ -634,11 +726,14 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 else:
                     approved = outcome == FinalReviewOutcome.APPROVE and result.get("draft")
                 if not approved:
-                    if owner_review and owner_review.artifact_click and outcome == FinalReviewOutcome.REJECT:
-                        current["finished"] = f"{kind}: rejected"
-                        save(state / "current.json", current)
-                        print(f"You rejected {kind.title()}. Private report: {report}", flush=True)
-                        return
+                    explicit = expected_cycle or (owner_review and owner_review.artifact_click)
+                    if explicit and outcome == FinalReviewOutcome.REJECT:
+                        receipt = rejection_receipt(runtime, handle.id, kind, result)
+                        if receipt:
+                            current.update(finished=f"{kind}: rejected", rejection_receipt=receipt)
+                            save(state / "current.json", current)
+                            print(f"You rejected {kind.title()}. Private report: {report}", flush=True)
+                            return
                     current["finished"] = f"{kind}: no signed output"
                     save(state / "current.json", current)
                     raise ValueError(
@@ -677,12 +772,15 @@ def main():
                            help="Review the saved public inputs using the Knowledge model budget before signing")
     operation.add_argument("--discover-sources", action="store_true",
                            help="Find new public leads with up to three searches for the saved cycle")
+    parser.add_argument("--v1", action="store_true", help="Require a bound private context before starting or resuming")
+    parser.add_argument("--expected-cycle", help="Resume only this reserved cycle, including older pending intake")
     parser.add_argument("--new", action="store_true", help="Start a fresh cycle after inspecting a closed run")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         asyncio.run(run_cycle(args.config, collect_only=args.collect_only, select_sources_only=args.select_sources,
-                              discover_sources_only=args.discover_sources, new=args.new))
+                              discover_sources_only=args.discover_sources, new=args.new, v1=args.v1,
+                              expected_cycle=args.expected_cycle))
     except KeyboardInterrupt:
         sys.exit("Stopped local worker. Rerun the command to resume the same pending cycle.")
     except (ValueError, OSError, RuntimeError, RPCError) as exc:

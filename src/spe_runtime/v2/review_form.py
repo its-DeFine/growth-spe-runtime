@@ -41,7 +41,7 @@ from .qualified_worker import Runtime, deliver_review, private_dir, write_immuta
 from .receipt_verifier import HUMAN_TO_RECEIPT
 from .research_notebook import Notebook
 from .review_authority import SignedReviewReceipt
-from .run_report import replace_file, temporal_link, yt_budget_lines
+from .run_report import plan_design_lines, replace_file, temporal_link, validation_plan_lines, yt_budget_lines
 from .truth_loop import checked_note, scope_of
 
 MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
@@ -193,7 +193,7 @@ class PendingReview:
             message += f" Selected {carried} of {len(self.research.rows)} {noun} for Opportunity."
         return message
 
-    async def record(self, decision, candidate, output):
+    async def record(self, decision, candidate, output, *, verified_envelope=None):
         if candidate is None and decision == "approve" and self.admission.kind == "opportunity":
             check_proposed_selection(self.admission, self.state["draft_body"], self.items)
         directory = private_dir(self.runtime.state / "item-reviews")
@@ -215,15 +215,17 @@ class PendingReview:
             else:
                 if gate != self.gate:
                     raise ValueError("This review has closed. Open the current report.")
-                unsigned, verifier = unsigned_review(
-                    self.config, self.pending, self.issuer, self.key_id, decision,
-                    candidate=candidate, approved_output=output,
-                )
-                print(f"Decision {decision} · {self.admission.kind} · {self.pending['run']}\n"
-                      f"Draft {self.subject.sha256}\n"
-                      f"Item selection {candidate.sha256 if candidate else 'whole stage'}\n"
-                      f"Approved output {output.sha256 if output else 'none'}", file=sys.stderr, flush=True)
-                signed = sign_review(unsigned, verifier, self.command)
+                signed = verified_envelope
+                if signed is None:
+                    unsigned, verifier = unsigned_review(
+                        self.config, self.pending, self.issuer, self.key_id, decision,
+                        candidate=candidate, approved_output=output,
+                    )
+                    print(f"Decision {decision} · {self.admission.kind} · {self.pending['run']}\n"
+                          f"Draft {self.subject.sha256}\n"
+                          f"Item selection {candidate.sha256 if candidate else 'whole stage'}\n"
+                          f"Approved output {output.sha256 if output else 'none'}", file=sys.stderr, flush=True)
+                    signed = sign_review(unsigned, verifier, self.command)
                 write_immutable(path, signed.model_dump_json(by_alias=True).encode())
             if gate == self.gate:
                 await deliver_review(handle, gate, decision, signed.model_dump_json(by_alias=True))
@@ -254,13 +256,20 @@ def plan_details(draft):
     parts = []
     for idea in draft.ideas:
         parts.append(f"<h2>{escape(idea.idea.id)}</h2><p>Goal: {escape(idea.goal_id)} · "
-                     f"Cost: {idea.cost} {escape(idea.currency)} · Owner: {escape(idea.owner)}<br>"
+                     f"Cost: {idea.cost} {escape(idea.currency)} · Planning ceiling: {idea.budget} {escape(idea.currency)} "
+                     f"· Owner: {escape(idea.owner)}<br>"
                      f"Stop: {escape(idea.stop_rule)}</p><ol>")
         for action in idea.actions:
             evidence = ", ".join(ref.id for ref in action.evidence_refs)
             parts.append(f"<li>{escape(action.action)} · {escape(action.measure)}: {action.target} "
                          f"· due {escape(action.due_at.isoformat())}<br>Evidence: {escape(evidence)}</li>")
         parts.append("</ol>")
+        if idea.design:
+            parts.extend(f"<p>{escape(line)}</p>" for line in plan_design_lines(idea.design.model_dump(mode="json")))
+    for gap in draft.research:
+        if gap.discriminator == "conditional_research":
+            parts.append(f"<h2>Validation plan · {escape(gap.candidate.id)}</h2>")
+            parts.extend(f"<p>{escape(line)}</p>" for line in validation_plan_lines(gap.model_dump(mode="json")))
     parts.append("<details><summary>Full plan</summary><pre>"
                  f"{escape(draft.model_dump_json(by_alias=True, indent=2))}</pre></details>")
     return "".join(parts)
@@ -353,7 +362,8 @@ def research_section(research, data, buttons):
 def review_page(book, data=None, error="", notice=""):
     data = book.draft_fields if data is None else data
     stage = book.admission.kind
-    parts = ['<form method="post" action="submit">']
+    target = escape(getattr(book, "submit_path", "submit"), quote=True)
+    parts = [f'<form method="post" action="{target}">']
     pinned = f'<input type="hidden" name="draft" value="{book.subject.sha256}">'
     parts.append(pinned)
     if error:
@@ -381,6 +391,20 @@ def review_page(book, data=None, error="", notice=""):
     elif stage != "plan":
         parts.append("<p>Choose Yes to accept an item, No to decline it, or Pending to review it later. "
                      "Only Yes items pass to the next stage. You can add feedback to any item.</p>")
+    if stage == "opportunity":
+        from .item_review import describe_decision, describe_design
+        body = book.state.get("draft_body") or {}
+        if audit := body.get("candidate_decisions"):
+            parts.append("<details><summary>All generated candidates and selection reasons</summary>")
+            for row in audit:
+                parts.append(f"<p><strong>{escape(describe_decision(row))}</strong></p>")
+                candidate = row.get("candidate") or {}
+                if row["disposition"] != "retained":
+                    if design := candidate.get("design"):
+                        parts.extend(f"<p>{escape(line)}</p>" for line in describe_design(design).splitlines())
+                    if test := candidate.get("research_test"):
+                        parts.append(f"<p>{escape(test['hypothesis'])}<br>{escape(test['free_test'])}</p>")
+            parts.append("</details>")
     if book.draft_notice:
         parts.append(f"<p>{escape(book.draft_notice)}</p>")
     parts.append(f'<p>Awaiting your decision · {escape(book.admission.kind.title())} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
@@ -425,7 +449,7 @@ def review_page(book, data=None, error="", notice=""):
         links = " ".join(f'<a href="{escape(url, quote=True)}" target="_blank" rel="noreferrer">'
                          f'{escape(label)}</a>' for label, url in item.source_links)
         parts.append(
-            f'<fieldset><legend>{escape(item.slot)}</legend><p>{escape(claim_text(book, item))}</p>'
+            f'<fieldset><legend>{escape(item.slot)}</legend><p>{("<br>".join(escape(line) for line in claim_text(book, item).splitlines()))}</p>'
             f'<p>Source: {escape(item.source)} {links}</p>'
             + decision_controls(value, f"keep-{n}", f"note-{n}", data.get(f"note-{n}", ""))
             + buttons.get(f"note-{n}", "") + '</fieldset>'
@@ -457,8 +481,11 @@ def review_page(book, data=None, error="", notice=""):
         if book.research is not None and book.research.articles is not None:
             meaning["knowledge"] = "Continue signs your fact-book decisions and research choices together."
         advance = "Finish review" if stage == "plan" else "Go to the next stage"
+        if getattr(book, "detached", False):
+            advance = "Review decision for signature"
+            meaning[stage] = "Your owner device must sign this decision before the workflow continues."
         parts.append(f'<p>{meaning[stage]}</p><button name="action" value="advance">{advance}</button></form>')
-        parts.append(f'<form method="post" action="submit">{pinned}'
+        parts.append(f'<form method="post" action="{target}">{pinned}'
                      f'<p>Reject the whole {stage} draft to stop this cycle.</p>'
                      f'<button name="action" value="reject">Reject {stage}</button></form>')
         return page({"knowledge": "Knowledge review", "opportunity": "Opportunity review", "plan": "Plan review"}[stage],
@@ -525,6 +552,9 @@ class ReviewHandler(FormHandler):
         if not 0 < length <= limit or self.headers.get_content_type() != "application/x-www-form-urlencoded":
             raise ValueError("Invalid review form data.")
         return fields(self.rfile.read(length).decode("utf-8"))
+
+    def decision_response(self, message):
+        self.show(page("Decision recorded", f"<p>{escape(message)}</p>"))
 
     def unavailable(self, reason):
         self.show(page("Reload Knowledge review", f'<p role="alert">{escape(str(reason))}</p>'
@@ -599,7 +629,7 @@ class ReviewHandler(FormHandler):
                 message = asyncio.run(book.submit(choices, research) if research else book.submit(choices))
             else:
                 raise ValueError("Choose an action to continue.")
-            self.show(page("Decision recorded", f"<p>{escape(message)}</p>"))
+            self.decision_response(message)
         except ValueError as exc:
             self.show(review_page(self.server.book, data, str(exc)), 400)
         except (OSError, TemporalError, subprocess.SubprocessError, RuntimeError):
@@ -675,11 +705,19 @@ def describe(book, report):
     if stage in ("knowledge", "opportunity"):
         print("To adjust any item or add feedback, use scripts/review.sh items or scripts/review.sh items --cli.")
     if stage == "plan":
-        for idea in book.state["draft"].ideas:
-            print(f"  {idea.idea.id}: {idea.cost} {idea.currency}; owner {idea.owner}")
+        draft = book.state["draft"]
+        for idea in draft.ideas:
+            print(f"  {idea.idea.id}: {idea.cost} {idea.currency} · planning ceiling {idea.budget} {idea.currency}"
+                  f" · owner {idea.owner} · stop {idea.stop_rule}")
             for action in idea.actions:
                 print(f"    {action.order}. {action.action} · {action.measure} {action.target} · due {action.due_at}")
                 print(f"       Reviewed evidence: {', '.join(ref.id for ref in action.evidence_refs)}")
+            if idea.design:
+                print("\n".join(plan_design_lines(idea.design.model_dump(mode="json"))))
+        for gap in draft.research:
+            if gap.discriminator == "conditional_research":
+                print(f"Validation plan · {gap.candidate.id}")
+                print("\n".join(validation_plan_lines(gap.model_dump(mode="json"))))
     findings = book.state.get("reviewer_result")
     for finding in findings.findings if findings else ():
         print(f"  Reviewer: {finding.detail}")

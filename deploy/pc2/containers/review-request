@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec /usr/bin/docker compose --env-file /etc/spe-stack/compose.env -f /opt/spe/containers/compose.yaml exec -T review python -m spe_runtime.v2.guest_review exchange --config /var/lib/spe/runtime.json

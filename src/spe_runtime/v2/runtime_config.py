@@ -140,6 +140,7 @@ class ReviewSigner(Closed):
 
 
 class RuntimeConfig(Closed):
+    private_context_file: str | None = Field(default=None, exclude_if=lambda value: value is None)
     source_catalog: Literal["livepeer-7", "ecosystem-25", "gpu-market-v1"] = "livepeer-7"
     review_signer: ReviewSigner | None = None
     truth: TruthIntakeConfig | None = None

@@ -283,6 +283,7 @@ def _gap(
     }
     if (test := scout.research_test) and research_receipt:
         payload.update(discriminator="conditional_research", research_lead_id=test.lead_id,
+                       supporting_lead_ids=test.supporting_lead_ids, design=scout.design,
                        affected_claim=research_receipt, requested_scope=test.hypothesis,
                        knowledge_request=test.free_test, resume_condition=test.missing_evidence,
                        revisit_trigger=test.stop_rule)
@@ -474,6 +475,10 @@ def triage(
             "bodies": {key: value.model_dump(mode="json") for key, value in bodies.items()},
             "gaps": [gap.model_dump(mode="json", by_alias=True) for gap in gaps],
         }
+        if decisions := state.get("candidate_decisions"):
+            draft_body["candidate_decisions"] = [row.model_dump(mode="json") for row in decisions]
+        if notes := state.get("scout_notes"):
+            draft_body["scout_notes"] = [row.model_dump(mode="json") for row in notes]
         if proposals:
             draft_body["proposed_terms"] = {key: terms.model_dump(mode="json") for key, terms in proposals.items()}
             for terms in proposals.values():

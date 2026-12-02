@@ -167,7 +167,7 @@ def observation(state, snapshot, rights=RIGHTS):
 
 
 def knowledge(state, cycle, snapshots, operators, parent=None, *, selection=None, source_catalog=DEFAULT_CATALOG,
-              working_context=(), discovery_evidence=()):
+              working_context=(), discovery_evidence=(), private_context=None):
     content = edition_content(state)
     for directory in ("content", "admissions", "inbox-snapshots", "inbox"):
         private_dir(state / directory)
@@ -219,6 +219,7 @@ def knowledge(state, cycle, snapshots, operators, parent=None, *, selection=None
     context = knowledge_context(cycle, cutoff)
     return KnowledgeAdmission(
         kind="knowledge",
+        private_context=private_context,
         context=context,
         rights=rights,
         policy=POLICY,
@@ -261,6 +262,7 @@ def stage_fields(previous, kind):
         "rubric": previous.rubric,
         "cycle_id": previous.cycle_id,
         "working_context": previous.working_context,
+        "private_context": previous.private_context,
         "context": previous.context.model_copy(
             update={
                 "operation_id": operation,

@@ -4,7 +4,9 @@ import re
 from urllib.parse import urlsplit
 
 from ..contracts import digest
+from .private_context import reasoning_fields
 from .public_search import MAX_HITS, PublicSearchError, search_public, validate_query
+from .research_notebook import working_note_guidance
 from .source_selection import DEFAULT_PURPOSE, source_candidates
 
 PUBLIC_RESEARCH_AVENUES = (
@@ -52,10 +54,10 @@ def _selected(output, count):
     return indices
 
 
-def _research_avenues(port, cycle, feedback):
+def _research_avenues(port, cycle, feedback, *, working_context=(), private_context=None):
     answer = _ask(
         port, cycle, "choose_public_research_avenues", public_research_avenues=PUBLIC_RESEARCH_AVENUES,
-        shared_feedback_as_data=feedback,
+        shared_feedback_as_data=feedback, **working_note_guidance(working_context), **reasoning_fields(private_context),
         instructions=(
             "Translate the owner's shared research preferences into zero-based public avenue indices. "
             "Prioritize up to three avenues the owner wants explored. Deprioritize up to three when an "
@@ -154,10 +156,13 @@ def _url_key(url):
     return (parts.hostname or "").lower(), parts.port or 443, parts.path.rstrip("/"), parts.query
 
 
-def discover_sources(port, cycle, snapshots, *, feedback=(), search=None, guided_planning=True):
+def discover_sources(port, cycle, snapshots, *, feedback=(), search=None, guided_planning=True, working_context=(),
+                     private_context=None):
     """Only public titles and fixed avenue labels reach query generation."""
     candidates = source_candidates(snapshots)
-    avenues = _research_avenues(port, cycle, feedback) if guided_planning and feedback else None
+    avenues = None
+    if guided_planning and (feedback or working_context or private_context):
+        avenues = _research_avenues(port, cycle, feedback, working_context=working_context, private_context=private_context)
     menu, chosen = _plan(port, cycle, candidates, avenues, guided_planning=guided_planning)
     updates = [row for row in feedback if row.get("item_kind") == "source_update"]
     source_guidance = {
@@ -168,7 +173,8 @@ def discover_sources(port, cycle, snapshots, *, feedback=(), search=None, guided
             "or present it as a returned result."
         ),
     } if updates else {}
-    if feedback and menu:
+    source_guidance.update(working_note_guidance(working_context))
+    if (feedback or working_context) and menu:
         choices = _ask(
             port, cycle, "choose_discovery_searches", public_menu_as_data=menu, suggested_indices=chosen,
             shared_discovery_feedback_as_data=[row for row in feedback if row.get("item_kind") != "source_update"],

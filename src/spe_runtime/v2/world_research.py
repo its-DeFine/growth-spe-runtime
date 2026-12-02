@@ -8,11 +8,12 @@ from pathlib import Path
 
 from ..contracts import canonical, digest, instant
 from ..source_catalog import SOURCES
+from .private_context import IncompleteContext, pinned_packet, reasoning_fields
 from .provider_routing import RoutedAdapter, prompt_for
 from .public_search import _eligible_url
-from .qualified_worker import open_worker_ledgers, private_dir, workflow_identity, write_immutable
+from .qualified_worker import edition_content, open_worker_ledgers, private_dir, workflow_identity, write_immutable
 from .research_choices_summary import WORLD_DESKS, WorldResearch
-from .research_notebook import Notebook
+from .research_notebook import Notebook, working_note_guidance
 from .runtime_config import RuntimeConfig, parse_private_document
 from .source_selection import source_candidates
 from .truth_loop import scope_of
@@ -132,12 +133,13 @@ def _shared(notebook, cycle):
     return ratings + [{"topic": r.get("review_topic"), "text": r["text"]} for r in updates]
 
 
-def _request(cycle, as_of, rows, feedback, route, *, shown=None):
+def _request(cycle, as_of, rows, feedback, route, *, shown=None, working_context=(), private_context=None):
     base = {
         "task": "select_world_research",
         "cycle": cycle,
         "as_of": as_of,
         "shared_relevance_feedback_as_data": feedback,
+        **working_note_guidance(working_context), **reasoning_fields(private_context),
         "instructions": (
             "Select one or two distinct, current findings per category when supported. Return fewer or none "
             "if the sources do not support a finding. Choose substantive research results, competitor product "
@@ -271,8 +273,10 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
     path = folder / f"{cycle}.json"
     inputs = private_dir(folder / "inputs") / path.name
     if path.exists() and not inputs.exists():
+        if "private_context" in current:
+            raise IncompleteContext("Incomplete context: the existing research ballot lacks its bound inputs.")
         return WorldResearch.for_review(state, cycle, scope)  # Already curated for this exact cycle.
-    identity = digest([scope, snapshots, selection])
+    identity = digest([scope, snapshots, selection] + ([current["private_context"]] if "private_context" in current else []))
     if inputs.exists():
         frozen = json.loads(inputs.read_bytes())
         if identity != frozen["inventory"]:
@@ -283,13 +287,16 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
     else:
         shown = _shown(state, cycle, scope)
         rows = world_candidates(state, cycle, scope, snapshots, selection, shown=shown)
+        notebook = Notebook(state, scope)
         request = _request(
             cycle,
             context.cutoff.date().isoformat(),
             rows,
-            _shared(Notebook(state, scope), cycle),
+            _shared(notebook, cycle),
             config.models.route("desk_analyst", "primary"),
-            shown=shown,
+            shown=shown, working_context=notebook.working_context(),
+            private_context=(pinned_packet(edition_content(state), current["private_context"])
+                             if "private_context" in current else None),
         )
         write_immutable(inputs, canonical({"inventory": identity, "request": request}).encode())
     output = {"items": []}

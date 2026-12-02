@@ -33,6 +33,7 @@ def _utc(value: datetime) -> datetime:
 
 
 ID = Annotated[str, StringConstraints(min_length=1, max_length=ID_MAX)]
+ResearchText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Version = ID
 Time = Annotated[datetime, AfterValidator(_utc)]
@@ -407,6 +408,47 @@ class Candidate(Closed):
         return self
 
 
+class MissionProposal(Closed):
+    """Human work proposed for review. A reward needs separate authorization, earning and issuance records."""
+
+    contributor_role: ResearchText
+    contribution: ResearchText
+    completion_evidence: ResearchText
+    reviewer_role: ResearchText
+    reward_kind: Literal["undecided", "cash", "platform_units", "venture_participation"]
+    reward_proposal: ResearchText
+    instrument_name: ResearchText | None = Field(default=None, exclude_if=is_none)
+    venture: ResearchText | None = Field(default=None, exclude_if=is_none)
+    governing_terms: ResearchText | None = Field(default=None, exclude_if=is_none)
+
+    @model_validator(mode="after")
+    def _reward_scope(self) -> MissionProposal:
+        if self.reward_kind in ("platform_units", "venture_participation") and not self.instrument_name:
+            raise ValueError("a proposed unit reward must name its instrument")
+        if self.reward_kind == "venture_participation" and not (self.venture and self.governing_terms):
+            raise ValueError("proposed participation must identify its venture and governing terms")
+        return self
+
+
+class PartnershipDesign(Closed):
+    """A proposed exchange and the evidence needed to test it. All roles and resources are proposals."""
+
+    beneficiary: ResearchText
+    constraint: ResearchText
+    exchange: ResearchText
+    demand_path: ResearchText
+    integration: Literal["existing_route", "integration_needed", "missing_capability"]
+    basis: ResearchText
+    owner_premise: ResearchText | None = Field(default=None, exclude_if=is_none)
+    conjecture: ResearchText
+    continuity: ResearchText
+    cost_and_risk: ResearchText
+    test_owner: ResearchText
+    test_resources: ResearchText
+    checkpoint: ResearchText
+    mission_proposal: MissionProposal | None = Field(default=None, exclude_if=is_none)
+
+
 class Gap(Closed):
     schema_: Literal["spe.gap.v1"] = Field(alias="schema")
     pin: Pin
@@ -415,14 +457,16 @@ class Gap(Closed):
     affected_claim: Pin
     discriminator: ID
     research_lead_id: Hash | None = Field(default=None, exclude_if=is_none)
-    requested_scope: ID
-    knowledge_request: ID
+    supporting_lead_ids: tuple[Hash, ...] = Field(default=(), exclude_if=lambda x: not x)
+    design: PartnershipDesign | None = Field(default=None, exclude_if=is_none)
+    requested_scope: ResearchText
+    knowledge_request: ResearchText
     assigned_desks: list[ID] = Field(min_length=1)
     answer: Pin | None
     review: Pin | None
     status: Literal["open", "review_pending", "resolved", "unknown"]
-    resume_condition: ID
-    revisit_trigger: ID
+    resume_condition: ResearchText
+    revisit_trigger: ResearchText
     expires: Time
 
     @model_validator(mode="after")

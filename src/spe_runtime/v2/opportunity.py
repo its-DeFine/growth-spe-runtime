@@ -39,6 +39,7 @@ def build_opportunity(
     tracer: Tracer | None = None,
     already_proposed=None,
     reviewed_leads=None,
+    creative=False,
 ) -> Workload:
     """Compose the S13 nodes; approval commits the pinned body to the checkpoint."""
     kind = "opportunities"
@@ -50,10 +51,11 @@ def build_opportunity(
         bundle = state["bundle"]
         # START admits a new round; an interrupt resume bypasses this node.
         reset = {
-            field: Replace(()) for field in ("scout_ideas", "comparisons", "challenges", "usage", "gaps")
+            field: Replace(()) for field in ("scout_ideas", "scout_occurrences", "scout_exclusions", "scout_notes", "comparisons", "challenges", "usage", "gaps")
         }
         reset.update(
             shortlist=(),
+            candidate_decisions=(),
             cases=(),
             gap_requests=(),
             triage_routes={},
@@ -163,7 +165,7 @@ def build_opportunity(
         {
             "admit": validate_input,
             **shortlist_steps(model_port=model_port, tracer=tracer, already_proposed=already_proposed,
-                              reviewed_leads=reviewed_leads),
+                              reviewed_leads=reviewed_leads, creative=creative, supported_facts=edition.supported_facts),
             "challenger": run_challenger,
             "challenge_join": join_challenges,
             "triage": run_triage,

@@ -120,6 +120,33 @@ def opportunity_links(content, supported, scout, body):
     return tuple(sorted(links))
 
 
+def describe_design(design):
+    labels = (("beneficiary", "Who benefits"), ("constraint", "What stops participation"),
+              ("exchange", "Proposed exchange and responsibilities"), ("demand_path", "Route to recurring demand"),
+              ("integration", "Integration status"), ("basis", "Source support"), ("owner_premise", "Owner premise"),
+              ("conjecture", "New hypothesis"), ("continuity", "Why participation could continue"),
+              ("cost_and_risk", "Costs, downside and unconfirmed support"), ("test_owner", "Proposed test owner"),
+              ("test_resources", "Test inputs and prerequisites"), ("checkpoint", "Checkpoint"))
+    lines = [f"{label}: {design[key].replace('_', ' ') if key == 'integration' else design[key]}"
+             for key, label in labels if design.get(key)]
+    if mission := design.get("mission_proposal"):
+        if isinstance(mission, dict):
+            lines.append("Proposed mission: " + " · ".join(f"{k.replace('_', ' ')}: {v}" for k, v in mission.items()
+                                                          if v is not None))
+        else:
+            lines.append("Proposed mission: " + mission)
+    return "\n".join(lines)
+
+
+def describe_decision(row):
+    title = f"{row['candidate_id']} · {row['disposition']}"
+    if original := row.get("submitted_id"):
+        title += f" (submitted as {original})"
+    if row.get("merge_into"):
+        title += f" into {row['merge_into']}"
+    return f"{title} — {row['reason']}"
+
+
 def opportunity_item(admission, scout):
     ident = scout.idea.id
     terms = admission.ideas.get(ident)
@@ -127,8 +154,11 @@ def opportunity_item(admission, scout):
     evidence = sorted({(p.id, p.sha256) for p in scout.evidence if p in supported})
     if test := scout.research_test:
         # A new wallet observation alone cannot change this private, no-spend research question.
-        fingerprint = digest([test.lead_id, evidence, test.hypothesis.casefold(), test.free_test.casefold(),
-                              test.missing_evidence.casefold(), test.stop_rule.casefold()])
+        inputs = [test.lead_id, evidence, test.hypothesis.casefold(), test.free_test.casefold(),
+                  test.missing_evidence.casefold(), test.stop_rule.casefold()]
+        if test.supporting_lead_ids or scout.design:
+            inputs.extend([sorted(test.supporting_lead_ids), scout.design.model_dump(mode="json") if scout.design else None])
+        fingerprint = digest(inputs)
         description = (f"Conditional research: {test.hypothesis}\nMissing evidence: {test.missing_evidence}"
                        f"\nPrivate test (no spend): {test.free_test}\nStop: {test.stop_rule}")
         return ReviewItem(ident, ident, f"Selected research lead {test.lead_id}", fingerprint,
@@ -145,6 +175,8 @@ def opportunity_item(admission, scout):
     }
     if admission.edition.offer_evidence is not None:
         inputs["signed_offers"] = admission.edition.offer_evidence
+    if scout.design:
+        inputs["design"] = scout.design.model_dump(mode="json")
     fingerprint = digest(inputs)
     source = ", ".join(p[0] for p in evidence) or "No verified evidence"
     return ReviewItem(ident, ident, source, fingerprint, digest([ident, fingerprint]),
@@ -180,6 +212,13 @@ def review_items(content, admission, state):
                     row = replace(row, source=f"{row.source} · {source}")
             if terms := body.get("proposed_terms", {}).get(row.id):
                 row = replace(row, description=describe_proposal(terms, body["routes"][row.id], body["supported_facts"]))
+            if scout.design:
+                assessment = {"needs_research": "Research or feasibility work", "good": "Ready for planning",
+                              "reject": "Fails the current evidence or feasibility checks"}.get(
+                                  body.get("routes", {}).get(row.id), "Awaiting assessment")
+                row = replace(row, description="Assessment: " + assessment + "\n" + describe_design(scout.design.model_dump(mode="json")) + "\n" + row.description)
+            if source_urls := {url for token in row.source.split() if (url := safe_url(token))}:
+                links = tuple(sorted(set(links) | {("Read selected source", url) for url in source_urls}))
             rows[row.id] = replace(row, source_links=links)
         return rows
     if admission.kind != "knowledge":

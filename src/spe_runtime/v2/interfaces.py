@@ -10,7 +10,8 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .contracts import (
     ID,
-    ID_MAX,
+    ResearchText,
+    PartnershipDesign,
     Artifact,
     Batch,
     Closed,
@@ -99,13 +100,11 @@ class StatementDisposition(Closed):
     read_back_ref: Pin | None = None
 
 
-ResearchText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ID_MAX)]
-
-
 class ResearchTest(Closed):
-    """A hypothesis and private, no-spend test based on one selected Knowledge lead."""
+    """A hypothesis and private, no-spend test based on selected Knowledge leads."""
 
     lead_id: Hash
+    supporting_lead_ids: tuple[Hash, ...] = Field(default=(), exclude_if=lambda ids: not ids)
     hypothesis: ResearchText
     missing_evidence: ResearchText
     free_test: ResearchText
@@ -116,7 +115,33 @@ class ScoutIdea(Closed):
     idea: Pin
     world_digest: Hash
     evidence: tuple[Pin, ...]
+    design: PartnershipDesign | None = Field(default=None, exclude_if=is_none)
     research_test: ResearchTest | None = Field(default=None, exclude_if=is_none)
+
+
+class SelectionDecision(Closed):
+    disposition: Literal["retained", "merged", "deferred", "excluded"]
+    reason: ResearchText
+    merge_into: ID | None = Field(default=None, exclude_if=is_none)
+
+
+class CandidateDecision(SelectionDecision):
+    submitted_id: ID | None = Field(default=None, exclude_if=is_none)
+    candidate_id: ID
+    origin: ID
+    candidate_digest: Hash
+    candidate: ScoutIdea | None = Field(default=None, exclude_if=is_none)
+
+
+class ScoutNote(Closed):
+    role: ID
+    reason: ResearchText
+
+
+class ScoutOccurrence(Closed):
+    submitted_pin: Pin | None = Field(default=None, exclude_if=is_none)
+    origin: ID
+    candidate: ScoutIdea
 
 
 class LeverComparison(Closed):
@@ -219,6 +244,7 @@ class PlanIdea(Closed):
     owner: ID
     stop_rule: ID
     actions: tuple[PlanAction, ...] = Field(min_length=1)
+    design: PartnershipDesign | None = Field(default=None, exclude_if=is_none)
     target_evidence: Pin | None = Field(default=None, exclude_if=is_none)
     triage_result: Pin | None = Field(default=None, exclude_if=is_none)
     rubric_result: Pin | None = Field(default=None, exclude_if=is_none)
@@ -350,6 +376,10 @@ class KnowledgeState(
 
 class ShortlistUpdate(TypedDict, total=False):
     proposed_terms: dict[ID, ProposedTerms]
+    scout_notes: Annotated[tuple[ScoutNote, ...], _union("merge_scout_notes", attrgetter("role"))]
+    scout_occurrences: Annotated[tuple[ScoutOccurrence, ...], _union("merge_occurrences", attrgetter("origin"))]
+    scout_exclusions: Annotated[tuple[CandidateDecision, ...], _union("merge_exclusions", attrgetter("origin"))]
+    candidate_decisions: tuple[CandidateDecision, ...]
     scout_ideas: Annotated[tuple[ScoutIdea, ...], merge_scouts]
     shortlist: tuple[ScoutIdea, ...]
     usage: UsageLedger

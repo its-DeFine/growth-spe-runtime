@@ -433,3 +433,171 @@ def test_editor_can_select_the_exact_variant_when_scouts_reuse_a_name_and_pin(kn
     simple = run("legacy", lambda _: ["clip-fit"])
     assert simple["shortlist"] == (variants[0],) and observed["legacy"][0] == historical
     assert all("selection_id" not in row for row in observed["legacy"][1]["ideas"])
+
+
+def test_research_prose_and_reviewed_anchors_survive_actual_scout_and_plan(knowledge_review, monkeypatch, authority):
+    from test_artifact_click import serve
+    from spe_runtime.v2.live_inputs import plan
+    from spe_runtime.v2.live_cycle import bind_cycle_context
+    from spe_runtime.v2.contracts import Pin
+    from spe_runtime.v2.review_form import PendingReview
+    from spe_runtime.v2.run_report import RunReports, stage_snapshot
+    from spe_runtime.v2.native_state import WorkflowState
+    from spe_runtime.v2.plan_writer import PlanWriter
+    from spe_runtime.v2.review_form import plan_details
+
+    runtime, manifest, record = knowledge_review
+    packet = research()
+    admitted = opportunity(runtime.content, manifest, record(packet), {})
+    packet_path = runtime.root / "fictional-prism-premises.json"
+    packet_path.write_text(json.dumps({"classification": "private", "sources": [{"id": "fictional-owner"}],
+                           "context_id": "fixture-prism", "context_version": "one",
+                           "owner_premises": {"shared_calibration": "A sample comparator might cut setup time."}}))
+    packet_path.chmod(0o600)
+    current = {"cycle": manifest.cycle_id}
+    config_path = runtime.root / "active.json"
+    bind_cycle_context(config_path, {**json.loads(config_path.read_text()), "private_context_file": packet_path.name},
+                       runtime.state, current)
+    admitted = admitted.model_copy(update={"private_context": Pin.model_validate(current["private_context"])})
+    native = WorkflowState("opportunity", admitted.state())
+    state = native.values
+    workflow = runtime.workflow_id(admitted)
+    ctx = ActivityContext(admitted.context, workflow, "fixture-run", "scout")
+    source, capability = (r.id for r in packet.rows[:2])
+    test = {"lead_id": source, "supporting_lead_ids": [capability],
+            "hypothesis": "Fictional Lantern Lab could sell recurring prism inspections.",
+            "missing_evidence": "Whether a remote worker can execute the inspection.",
+            "free_test": "Compare supported operations with the lab's public sample. ".ljust(258, "x"),
+            "stop_rule": "Defer until an operator can reproduce the sample."}
+    design = {"beneficiary": "Glass inspectors need recurring defect counts.",
+              "constraint": "A fictional builder has a working checker and cannot finance a hosting trial.",
+              "exchange": "The builder would maintain the checker. A host might lend a test slot for usage reports.",
+              "demand_path": "Paid recurring inspections could generate worker jobs if the adapter works.",
+              "integration": "integration_needed", "basis": "The two selected leads describe a need and a checker.",
+              "owner_premise": "The owner believes shared calibration can lower setup cost; unverified.",
+              "conjecture": "Reliable counts could retain inspectors.", "continuity": "Renewals would pay for service.",
+              "cost_and_risk": "Hosting time, support hours and failed calibration. No offers confirmed.",
+              "test_owner": "Proposed integration reviewer", "test_resources": "Public sample and documentation.",
+              "checkpoint": "Review the compatibility table after a first desktop pass."}
+    def idea(name, body=test):
+        return {"idea": {"id": name, "version": "1", "sha256": digest(name)}, "world_digest": state["world_digest"],
+                "evidence": [], "research_test": body, "design": design}
+    ideas = [idea("prism-inspection"), idea("mirror-inspection"),
+             idea("prism-school", {**test, "hypothesis": "A school might need one demonstration."}),
+             idea("copper-inspection", {**test, "hypothesis": "Does copper inspection use this worker?"}),
+             idea("invalid-anchor", {**test, "supporting_lead_ids": [packet.rows[23].id]}),
+             {**idea("bad-prose"), "research_test": {**test, "free_test": ""}}]
+    variants = [idea("prism-assay", {**test, "hypothesis": hypothesis}) for hypothesis in (
+        "Clinics could renew spectral checks each month.", "Makers could pool requests for cheaper batch runs.")]
+    ideas.extend([*variants, variants[0]])
+    variant_ids = set()
+    decisions = {"prism-inspection": {"disposition": "retained", "reason": "Tests the missing worker adapter."},
+                 "prism-school": {"disposition": "deferred", "reason": "One demonstration gives no renewal signal."},
+                 "copper-inspection": {"disposition": "excluded", "reason": "The cited checker only measures glass."},
+                 "mirror-inspection": {"disposition": "merged", "reason": "Same buyer, output and test.",
+                                       "merge_into": "prism-inspection"}}
+
+    def invoke(call, route, prompt):
+        req = json.loads(prompt.split("\n", 1)[1])
+        assert req["private_context_as_data"]["owner_premises"]["shared_calibration"]
+        assert req["owner_item_feedback_as_data"][0]["note"] == previous_comment
+        if call.role in SCOUT_ROLES:
+            assert "design" in req["reply_schema"]["$defs"]["ScoutIdea"]["required"]
+            assert "at most one" not in req["output_instruction"]
+            return ModelReply(output={"ideas": ideas}, usage=usage_for(call, route, (100, 30)))
+        assert req["reply_schema"]["required"] == ["decisions"]
+        variant_ids.update(row["idea"]["id"] for row in req["ideas"] if row["idea"]["id"].startswith("prism-assay"))
+        assert len(variant_ids) == 2, "Both different scout proposals need independently selectable IDs"
+        for key in variant_ids:
+            decisions[key] = {"disposition": "retained", "reason": "A different buyer or service arrangement."}
+        return ModelReply(output={"decisions": decisions}, usage=usage_for(call, route, (80, 20)))
+
+    monkeypatch.setattr(runtime.ledger.adapter, "invoke_route", invoke)
+    port = LivePrompts(runtime.ledger.scoped("fictional-field-lab"), admitted, runtime.content)
+    previous_comment = "Prioritize recurring inspection requests over one-off demos."
+    with closing(runtime.journal.connect()) as db, db:
+        runtime.truth.remember_items(db, "field-lab-scope", "earlier-fixture", "opportunity",
+                                     [{"kind": "item", "key": "prism", "item_id": "prism", "selected": True, "note": previous_comment}])
+        runtime.truth.freeze(db, workflow, "field-lab-scope", None)
+    steps = runtime.workload(admitted, workflow).steps
+    native.apply(steps[SCOUT_ROLES[0]](state, ctx))
+    assert {r.idea.id for r in state["scout_ideas"]} == set(decisions) | {"prism-assay"}
+    native.apply(steps["synthesis_editor"](state, ctx))
+    native.apply(steps["triage"](state, ctx))
+    audit = state["draft_body"]["candidate_decisions"]
+    assert len(audit) == len(ideas)
+    variant_rows = [row for row in audit if row.get("submitted_id") == "prism-assay"]
+    assert {r["candidate_id"] for r in variant_rows} == variant_ids
+    assert sorted(r["disposition"] for r in variant_rows) == ["merged", "retained", "retained"]
+    rows = {row["candidate_id"]: row for row in audit if row["candidate_id"] not in variant_ids}
+    assert {k: v["disposition"] for k,v in rows.items()} == {
+        "prism-school":"deferred", "copper-inspection":"excluded", "prism-inspection":"retained", "mirror-inspection":"merged", "invalid-anchor":"excluded", "bad-prose":"excluded"}
+    assert "free_test" in rows["bad-prose"]["reason"] and "selected" in rows["invalid-anchor"]["reason"]
+    assert rows["mirror-inspection"]["reason"] == decisions["mirror-inspection"]["reason"]
+    assert rows["mirror-inspection"]["merge_into"] == "prism-inspection"
+    assert state["triage_routes"] == dict.fromkeys(variant_ids | {"prism-inspection"}, "needs_research")
+    item = review_items(runtime.content, admitted, state)["prism-inspection"]
+    assert design["constraint"] in item.description and packet.rows[1].source in item.source
+    config_path = runtime.root / "active.json"
+    key = admit(runtime.root, json.loads(config_path.read_text()), {}, admitted)
+    runtime.admissions[key] = admitted
+    config = json.loads(config_path.read_text())
+    config["admissions"].append(key)
+    config_path.write_text(json.dumps(config))
+    state["reviewer_result"] = ReviewerResult(outcome=ReviewerOutcome.PASS, findings=())
+    state.update(steps["prepare_review"](state, ctx))
+    subject = admitted.edition.edition.model_copy(update={"id": "opportunities", "sha256": digest(state["draft_body"])})
+    pending = {"workflow": workflow, "admission": key, "run": ctx.workflow_run_id, "subject": subject.model_dump(),
+               **state["interrupt_payload"].model_dump(mode="json")}
+    book = PendingReview(config_path, runtime, pending, "test-issuer", "test-public-key", (), artifact_click=True)
+    book.state, book.items = state, review_items(runtime.content, admitted, state)
+    book.subject = subject
+
+    async def fixture_signature(decision, candidate, output):
+        unsigned, _ = unsigned_review(config_path, pending, "test-issuer", "test-public-key", decision,
+                                      candidate=candidate, approved_output=output)
+        signature = base64.urlsafe_b64encode(authority[1].sign(signed_message(unsigned))).decode().rstrip("=")
+        signed = unsigned.model_copy(update={"signature": signature})
+        response = {"decision": decision, "envelope": signed.model_dump_json(by_alias=True)}
+        with closing(runtime.journal.connect()) as db, db:
+            token = runtime.journal.current.set(db)
+            try:
+                answer = steps["final_review"](state, replace(ctx, response=response))
+                native.apply(answer)
+                assert state["decision"] == "change"
+                state.update(steps[FINAL_REVIEW_TARGETS[state["decision"]]](state))
+            finally:
+                runtime.journal.current.reset(token)
+    book.record = fixture_signature
+    with serve(book) as client:
+        html = client.get("").raise_for_status().text
+        assert "All generated candidates and selection reasons" in html and "Awaiting your decision" in html
+        assert 'value="pending" selected' in html and html.count('name="keep-') == 3
+        assert design["constraint"] in html and decisions["mirror-inspection"]["reason"] in html
+        assert decisions["copper-inspection"]["reason"] in html and decisions["prism-school"]["reason"] in html
+        assert f'href="{packet.rows[1].source}"' in html
+    path = RunReports(runtime.state / "reports").write("fictional-field-lab", "fixture workflow", "opportunity",
+                                                      "awaiting_review", stage_snapshot("opportunity", state, runtime.content))
+    report = (path / "report.html").read_text()
+    assert decisions["prism-school"]["reason"] in report and design["constraint"] in report
+    with pytest.raises(ValueError, match="without a signed approval"):
+        plan(runtime.content, admitted, state, {})
+    for chosen in variant_ids:
+        _, _, narrowed, _ = selection(runtime.content, admitted, state, ItemReview(subject=subject,
+            choices={key: Choice(selected=key == chosen) for key in book.items}))
+        assert [r.idea.id for r in narrowed["shortlist"]] == [chosen]
+    with serve(book) as client:
+        form = {"action": "advance", "draft": subject.sha256}
+        form.update({f"keep-{n}": "yes" if key in variant_ids else "no" for n, key in enumerate(book.items)})
+        form.update({f"note-{n}": "" for n in range(len(book.items))})
+        confirmation = client.post("submit", data=form)
+        assert confirmation.status_code == 200 and "Decision recorded" in confirmation.text, confirmation.text
+    assert {r.idea.id for r in state["shortlist"]} == variant_ids
+    plan_input = plan(runtime.content, admitted, state, {})
+    writer = PlanWriter(runtime.content, plan_input.rights, lambda cycle, incoming: plan_input.source.completed())
+    draft = writer(plan_input.state(), context=plan_input.context, model_port=port)["draft"]
+    assert {gap.candidate.id for gap in draft.research} == variant_ids and not draft.ideas
+    assert {gap.requested_scope for gap in draft.research} == {r["research_test"]["hypothesis"] for r in variants}
+    assert draft.research[0].knowledge_request == test["free_test"]
+    visible = plan_details(draft).split("<details>", 1)[0]
+    assert design["test_owner"] in visible and design["checkpoint"] in visible

@@ -366,3 +366,58 @@ def test_share_one_form_comment_for_future_scouts_without_deciding_the_item(book
         assert source['text'] == 'Private fact feedback' and source['review_topic'] == 'Source fact'
         assert 'Decision recorded' in client.post('submit', data={**data, 'action': 'advance'}).raise_for_status().text
         assert notebook.discovery_feedback('later') == [source] and book.draft_path.read_bytes() == original_draft
+
+
+def exercise_guest_gate(template, pending, monkeypatch, action="advance"):
+    """Use the enrolled fixture signer from the owner device and a real waiting Temporal stage."""
+    import sys
+    from pathlib import Path
+    from urllib.parse import urljoin
+
+    from spe_runtime.v2 import guest_review, owner_review
+
+    @contextmanager
+    def running(server):
+        with server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                thread.join()
+
+    signer = Path(json.loads(template.read_bytes())["review_signer"]["sign_with"][0])
+    assert signer == template.parent.parent / "sign-review"
+    monkeypatch.setattr(review_form, "LOCAL_SIGNER", signer)
+    state = guest_review.state_for(template)
+    with running(guest_review.make_server(template, 0)) as guest:
+        port = guest.server_port
+        url = guest_review.bookmark(state)
+        with httpx.Client(trust_env=False, base_url=url, headers={"Origin": guest.origin}) as client:
+            form = client.get("").raise_for_status().text
+            route = re.search(r'action="([0-9a-f]{64}/submit)"', form)[1]
+            data = {"action": action, "draft": pending["subject"]["sha256"]}
+            assert client.post(route, data=data, headers={"Origin": "https://other.example"}).status_code == 403
+            assert client.post("0" * 64 + "/submit", data=data).status_code == 409
+            packet = client.post(route, data=data, headers={"Accept": "application/json"}).raise_for_status().json()
+            assert packet["unsigned"]["receipt"]["continuation_id"] == pending["run"]
+            unsigned = json.dumps(packet["unsigned"])
+            assert client.post(route.replace("submit", "signed"), data={"envelope": unsigned}).status_code == 409
+
+    with running(guest_review.make_server(template, port)) as guest, running(FormServer(None, 0, owner_review.OwnerHandler)) as mac:
+        assert guest_review.bookmark(state) == url and guest.server_address[0] == "127.0.0.1"
+        assert (state / "guest-review.url").stat().st_mode & 0o077 == 0
+        mac.config, mac.confirmation = template, None
+        mac.command = [sys.executable, "-m", "spe_runtime.v2.guest_review", "exchange", "--config", str(template)]
+        with httpx.Client(trust_env=False, base_url=mac.origin + mac.prefix,
+                          headers={"Origin": mac.origin}, timeout=30) as client:
+            form = client.get("").raise_for_status().text
+            resume = re.search(r'action="([0-9a-f]{64}/prepared)"', form)[1]
+            confirm = client.post(resume).raise_for_status()
+            assert "Confirm on your owner device" in confirm.text and pending["run"] in confirm.text
+            assert pending["subject"]["sha256"] in confirm.text
+            sign = urljoin(str(confirm.url), re.search(r'action="(\.\./confirm/[\w-]+)"', confirm.text)[1])
+            assert client.post(sign, headers={"Origin": "https://other.example"}).status_code == 403
+            assert "Decision recorded" in client.post(sign).raise_for_status().text
+            assert client.post(sign).status_code == 409

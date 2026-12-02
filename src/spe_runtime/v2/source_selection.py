@@ -4,8 +4,10 @@ from collections.abc import Mapping
 
 from ..contracts import digest
 from ..public_sources import ENDPOINTS
+from .private_context import reasoning_fields
 from .provider_ledger import StagePort
 from .provider_routing import prompt_for
+from .research_notebook import working_note_guidance
 from .source_duplicates import check_source_duplicates
 
 DEFAULT_PURPOSE = (
@@ -128,7 +130,8 @@ def _decisions(output, batch):
     return [results[index] for index in indexed]
 
 
-def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=DEFAULT_PURPOSE):
+def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=DEFAULT_PURPOSE, working_context=(),
+                   private_context=None):
     """Use the caller's scoped, metered desk port and already-approved research inputs."""
     candidates = source_candidates(snapshots)
     input_bytes, output_tokens = 60_000, 4096
@@ -138,6 +141,7 @@ def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=D
         output_tokens = min(output_tokens, route.max_output_tokens)
     base = {
         "task": "select_public_sources", "cycle": cycle, "purpose": purpose, "instructions": RUBRIC,
+        **working_note_guidance(working_context), **reasoning_fields(private_context),
         "owner_coaching_as_data": coaching, "research_context_as_data": context,
         "public_desks": PUBLIC_DESKS, "candidate_count": len(candidates),
         "inventory_digest": digest([row["citation_id"] for row in candidates]),

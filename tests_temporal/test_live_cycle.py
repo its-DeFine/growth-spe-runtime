@@ -394,6 +394,10 @@ with Path({str(opened)!r}).open("a") as log:
                         ], capture_output=True, text=True, timeout=15)
                         assert shown.returncode == 0 and "Plan" in shown.stdout, shown
                         assert fact.fact_id in shown.stdout and "Reviewed evidence" in shown.stdout
+                        if "private_context_file" in config:
+                            from test_artifact_click import exercise_guest_gate
+                            await asyncio.to_thread(exercise_guest_gate, template, pending, monkeypatch)
+                            continue
                         submitted = await asyncio.to_thread(subprocess.run, [
                             str(CLONE / "scripts/review.sh"), "approve", "--config", active,
                             "--pending", str(path), "--cli",

@@ -45,6 +45,7 @@ from .opportunity_levers import DatedRules
 from .opportunity_triage import CaseDraft, CriterionResult, EditionInputs, IdeaInputs
 from .plan_graph import build_plan_graph
 from .plan_writer import CompletedOpportunity, PlanWriter
+from .private_context import binding_path, bound_pin, external_location, pinned_packet
 from .provider_ledger import ProviderLedger
 from .provider_routing import RoutedAdapter
 from .receipt_verifier import OPERATOR_ROLE
@@ -66,6 +67,7 @@ class Admission(Closed):
     rubric: Pin
     cycle_id: ID | None = None
     working_context: Pin | None = Field(default=None, exclude_if=lambda pin: pin is None)
+    private_context: Pin | None = Field(default=None, exclude_if=lambda pin: pin is None)
 
 
 class KnowledgeAdmission(Admission):
@@ -309,6 +311,12 @@ class Runtime:
                 if row.get("status") == "true"]
 
     def workload(self, admission: Admission, workflow_id):
+        if admission.private_context:
+            external_location(self.root)
+            external_location(self.state)
+            bound_pin(binding_path(self.state, admission.cycle_id), admission.cycle_id,
+                      self.config.models, admission.private_context)
+            pinned_packet(self.content, admission.private_context)
         if isinstance(admission, (OpportunityAdmission, PlanAdmission)) and admission.yt_funding is not None:
             from .yt_funding import WalletFunding
             funding = self.content.get(admission.yt_funding, WalletFunding)
@@ -319,7 +327,7 @@ class Runtime:
                 raise ValueError("The admitted budget is not supported by the saved matured YT proceeds.")
         review = self.config.trust.verifier(self.root, self.journal.receipt_ledger(workflow_id + "/review"))
         model = self.ledger.scoped(workflow_id)
-        if self.config.server.auth == "local-dev" and self.config.live_models:
+        if self.config.live_models and (self.config.server.auth == "local-dev" or admission.private_context):
             model = LivePrompts(model, admission, self.content)
         feedback = self.truth.feedback(workflow_id)
         # A worker from before partial signing may have recorded every proposal at display time.
@@ -367,6 +375,7 @@ class Runtime:
             seen = {r["key"] for r in feedback if r.get("kind") == "proposed"}
             workload = build_opportunity(
                 model_port=model, verifier=review, rules=admission.rules, edition=admission.edition,
+                creative=admission.private_context is not None,
                 ideas=admission.ideas, workflow_version=WORKFLOW_VERSION,
                 policy_digest=admission.policy.sha256, tracer=self.scorer,
                 reviewed_leads=lambda: {row["id"] for row in

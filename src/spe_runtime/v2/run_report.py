@@ -79,15 +79,25 @@ def reviewed_source(content, gap):
     from .item_review import REVIEW_PIN, ItemReview
     from .review_authority import SignedReviewReceipt
 
+    from .knowledge_edition import fact_source
+    from .operator_intake import Fact
+
     receipt = content.get(gap.affected_claim, SignedReviewReceipt).receipt
-    if (receipt.decision in ("accept", "supersede") and receipt.approved_output == gap.edition
-            and receipt.candidate and receipt.candidate.id == REVIEW_PIN):
+    if receipt.decision not in ("accept", "supersede") or receipt.approved_output != gap.edition:
+        return None
+    sources = {}
+    if receipt.candidate and receipt.candidate.id == REVIEW_PIN:
         ballot = content.get(receipt.candidate, ItemReview)
         if ballot.research and ballot.subject == receipt.subject and ballot.research.run == receipt.continuation_id:
-            for row in ballot.research.rows:
-                if row.id == gap.research_lead_id and row.selected is True:
-                    return " ".join((safe_url(token) or "[source withheld]") if "://" in token else token
-                                    for token in row.source.split())
+            sources = {row.id: row.source for row in ballot.research.rows if row.selected is True}
+    ids = tuple(dict.fromkeys((gap.research_lead_id, *gap.supporting_lead_ids)))
+    if missing := set(ids) - sources.keys():
+        for pin in content.get(gap.edition, EditionDraft).facts:
+            if pin.sha256 in missing and (fact := content.get(pin, Fact)).status == "supported":
+                sources[pin.sha256] = fact_source(content, fact)
+    if all(ident in sources for ident in ids):
+        return " · ".join(" ".join((safe_url(token) or "[source withheld]") if "://" in token else token
+                                    for token in sources[ident].split()) for ident in ids)
     return None
 
 
@@ -148,6 +158,10 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         result["gaps"].extend(f"{q.slot}: {q.text}" for q in edition.questions if q.status == "open")
         result["scores"] = [wire(row) for row in score_artifact("report", edition.wire())]
     if body:
+        if body.get("candidate_decisions"):
+            result["candidate_decisions"] = body["candidate_decisions"]
+        if body.get("scout_notes"):
+            result["scout_notes"] = body["scout_notes"]
         result["opportunities"] = [wire(row) for row in state.get("cases", ())]
         covered = {row["idea_id"] for row in result["opportunities"]}
         result["opportunities"].extend(
@@ -171,7 +185,8 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         tests = [gap for gap in gaps if gap.discriminator == "conditional_research"]
         if tests:
             result["research"] = [wire(gap) for gap in tests]
-            result["research_sources"] = {gap.research_lead_id: reviewed_source(content, gap) for gap in tests}
+            result["research_sources"] = {gap.pin.sha256 if gap.supporting_lead_ids else gap.research_lead_id:
+                                          reviewed_source(content, gap) for gap in tests}
             if stage == "plan":
                 result["research_goal"] = draft.goal_id
     return result
@@ -181,6 +196,45 @@ def display(value):
     if value is None:
         return "Not recorded"
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def plan_design_lines(design):
+    if not design:
+        return []
+    lines = [
+        f"Proposed test owner — {design['test_owner']}",
+        f"Inputs and prerequisites — {design['test_resources']}",
+        f"Demand depends on — {design['demand_path']} ({design['integration'].replace('_', ' ')})",
+        f"Costs, risks and unconfirmed support — {design['cost_and_risk']}",
+        f"Checkpoint — {design['checkpoint']}",
+    ]
+    if mission := design.get("mission_proposal"):
+        reward = mission["reward_kind"].replace("_", " ")
+        if name := mission.get("instrument_name"):
+            reward += f", {name}"
+        lines.extend([
+            f"Proposed human mission — {mission['contributor_role']}: {mission['contribution']}",
+            f"Completion evidence — {mission['completion_evidence']}",
+            f"Proposed reviewer — {mission['reviewer_role']}",
+            f"Proposed reward ({reward}) — {mission['reward_proposal']}",
+        ])
+        if mission["reward_kind"] == "venture_participation":
+            lines.append(f"Proposed venture and governing terms to verify — {mission['venture']}, {mission['governing_terms']}")
+        lines.append("An authorized commitment, earned entitlement and actual issuance each require separate evidence.")
+    return lines
+
+
+def validation_plan_lines(test):
+    lines = [
+        f"Hypothesis — {test['requested_scope']}", f"Private no-spend test — {test['knowledge_request']}",
+        f"Evidence needed — {test['resume_condition']}",
+    ]
+    lines.extend(plan_design_lines(test.get("design")))
+    if not test.get("design"):
+        lines.append("Research desk — " + ", ".join(test["assigned_desks"]))
+    lines.extend([f"Review by — {test['expires'][:10]}", f"Stop rule — {test['revisit_trigger']}",
+                  "This plan authorizes no outreach, spending, publication, assignment or execution."])
+    return lines
 
 
 def replace_file(path: Path, text: str):
@@ -399,16 +453,31 @@ def sections_for(stages, *, preview_config=None):
         for test in tests:
             if stage == "opportunity" and test["pin"]["sha256"] in plan_tests:
                 continue
-            source = row.get("research_sources", {}).get(test["research_lead_id"]) or ""
+            source = row.get("research_sources", {}).get(test["pin"]["sha256"] if test.get("supporting_lead_ids")
+                                                      else test["research_lead_id"]) or ""
             links = [(f"Read source at {urlsplit(url).hostname}", url)
                      for token in source.split() if (url := safe_url(token))]
             citation = " ".join(token for token in source.split() if "://" not in token)
             details = [f"Hypothesis — {test['requested_scope']}",
                        f"Evidence needed — {test['resume_condition']}", f"No-spend test — {test['knowledge_request']}",
                        f"Stop rule — {test['revisit_trigger']}"]
+            if stage == "plan":
+                details = validation_plan_lines(test)
             if citation or not links:
                 details.append(f"Source — {citation or 'Unavailable in the selected Knowledge record.'}")
             test_sections.append((f"{stage.title()} research test", details, links))
+        if stage == "opportunity":
+            from .item_review import describe_decision, describe_design
+            for decision in row.get("candidate_decisions", ()):
+                entry = [describe_decision(decision)]
+                candidate = decision.get("candidate") or {}
+                if design := candidate.get("design"):
+                    entry.extend(describe_design(design).splitlines())
+                if test := candidate.get("research_test"):
+                    entry.append("Smallest test — " + test["free_test"])
+                    entry.append("Stop or revise — " + test["stop_rule"])
+                test_sections.append(("Candidate review", entry, []))
+            opportunities.extend(f"{note['role']} — {note['reason']}" for note in row.get("scout_notes", ()))
         for case in row["opportunities"]:
             if case["idea_id"] in test_candidates:
                 continue
@@ -429,11 +498,15 @@ def sections_for(stages, *, preview_config=None):
                 plans.append("Research-only plan. Spending authorized — None.")
             if goal := row.get("research_goal"):
                 plans.append(f"Recorded growth goal — {goal}")
+        if row["plans"]:
+            plans.append("Approval records this private plan. Outreach, spending, publication and execution require separate authority.")
         for idea in row["plans"]:
             plans.append(f"{idea['idea']['id']} · Cost: {money(idea['cost'], idea['currency'])}"
+                         f" · Planning ceiling: {money(idea['budget'], idea['currency'])}"
                          f" · Owner: {idea['owner']} · Stop: {idea['stop_rule']}")
-            plans.extend(f"{action['action']} · {action['measure']} · due {action['due_at'][:10]}"
+            plans.extend(f"{action['action']} · {action['measure']} {action['target']} · due {action['due_at'][:10]}"
                          for action in idea["actions"])
+            plans.extend(plan_design_lines(idea.get("design")))
         scores.extend(f"{name} · {score['criterion'].replace('_', ' ')}: {score['result']}"
                       for score in row["scores"])
     sections.insert(0, ("At a glance", at_a_glance(stages, delta, new, changed), []))

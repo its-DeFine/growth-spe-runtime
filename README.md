@@ -25,11 +25,17 @@ One cycle has three human decisions. The owner chooses which claims to accept, w
    - The **capability scout** looks for work the ecosystem has the tools or resources to do.
    - The **market scout** looks for an approach that has worked elsewhere and could apply here.
 
-   An editor draws up a shortlist. A challenger tests the case for each idea. A gap can go back to Knowledge as a specific research question. The owner signs the selection of opportunities to take into planning.
+   Scouts can combine multiple reviewed sources into a new idea. The review distinguishes sourced observations from the proposed arrangement and identifies how repeat usage would reach Livepeer. The editor records why each idea was kept, merged, deferred or excluded. The owner selects which ideas go into planning.
 
-5. **Review the plan.** For an opportunity with enough support, the plan writer proposes an action, who would own it, what it would cost, how to measure the result and when to stop. The owner reviews the complete plan and decides whether to keep it in the private queue. Execution, spending and publication require separate decisions.
+5. **Review the plan.** The plan writer proposes the next action, who would own it, what it would cost, how to measure the result and when to stop. If the buyer or delivery route is uncertain, the plan can investigate that question first. The owner reviews the complete plan and decides whether to keep it in the private queue. Execution, spending and publication require separate decisions.
 
 Temporal saves progress at each stage so a run can pause for review and resume after a signed decision. Stages that share a cycle ID can appear in one private HTML or Markdown report.
+
+## Run unattended in a private VM
+
+The VM runs the workflow service, edition scheduler and review service under Docker Compose. A cycle can wait for its owner while the owner's computer is offline. On return, the owner reviews the exact pending decision and signs it on the enrolled device. The next stage uses the signed selection.
+
+Use the [virtual machine bootstrap](deploy/pc2/vm/README.md) and the [container installation and recovery guide](deploy/pc2/containers/README.md). The private v1 profile requires an external context file. It binds each edition to the version it read, and reports an incomplete edition when a required file is missing. Supply provider authentication, trust settings and private context at installation time. Build the image from a reviewed Git commit.
 
 ## Start here
 

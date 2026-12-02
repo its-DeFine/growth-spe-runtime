@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from pydantic import Field
 
 from ..contracts import digest
-from .contracts import ID, Closed, Context, Gap, Hash, NonNegDecimal, Pin, Ref
+from .contracts import ID, Closed, Context, Gap, Hash, NonNegDecimal, PartnershipDesign, Pin, Ref, is_none
 from .interfaces import (
     CaseForSuccess,
     PlanAction,
@@ -118,6 +118,7 @@ class RecommendationEvidence(Closed):
     budget: NonNegDecimal
     currency: ID
     actions: tuple[PlanAction, ...] = Field(min_length=1)
+    design: PartnershipDesign | None = Field(default=None, exclude_if=is_none)
     triage_result: Pin
     rubric_result: Pin
 
@@ -135,10 +136,8 @@ def bind_reviewed_w2_recommendations(
         idea: tuple(W2CriterionEvidence.from_result(row) for row in rows)
         for idea, rows in source.criteria.items()
     }
-    reviewed_ideas = {
-        item["idea"]["id"]: Pin.model_validate(item["idea"])
-        for item in reviewed_body["candidates"]
-    }
+    reviewed_candidates = {item["idea"]["id"]: item for item in reviewed_body["candidates"]}
+    reviewed_ideas = {key: Pin.model_validate(item["idea"]) for key, item in reviewed_candidates.items()}
     if (
         not approved_digest
         or digest(reviewed_body) != approved_digest
@@ -173,6 +172,7 @@ def bind_reviewed_w2_recommendations(
             budget=case.budget,
             currency=case.currency,
             actions=actions[case.idea_id],
+            design=reviewed_candidates[case.idea_id].get("design"),
             triage_result=triage,
             rubric_result=rubric,
         )
@@ -406,6 +406,7 @@ class PlanWriter:
                     owner=case.owner,
                     stop_rule=case.stop_rule,
                     actions=actions[case.idea_id],
+                    design=evidence[case.idea_id][1].design,
                     target_evidence=evidence[case.idea_id][0],
                     triage_result=evidence[case.idea_id][1].triage_result,
                     rubric_result=evidence[case.idea_id][1].rubric_result,

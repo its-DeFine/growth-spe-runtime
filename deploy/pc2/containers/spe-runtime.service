@@ -1,0 +1,18 @@
+[Unit]
+Description=Private SPE guest services
+Requires=docker.service
+PartOf=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/spe/containers
+ExecStart=/usr/bin/docker compose --env-file /etc/spe-stack/compose.env up -d --wait --wait-timeout 150
+ExecStop=/usr/bin/docker compose --env-file /etc/spe-stack/compose.env stop --timeout 45
+TimeoutStartSec=180
+TimeoutStopSec=150
+
+[Install]
+WantedBy=multi-user.target
