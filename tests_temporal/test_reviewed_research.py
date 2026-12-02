@@ -649,8 +649,11 @@ def test_research_prose_and_reviewed_anchors_survive_actual_scout_and_plan(knowl
         if call.role in SCOUT_ROLES:
             assert "design" in req["reply_schema"]["$defs"]["ScoutIdea"]["required"]
             assert "at most one" not in req["output_instruction"]
+            assert "routed paid units" in req["output_instruction"]
+            assert "cost per accepted result" in req["output_instruction"]
             return ModelReply(output={"ideas": ideas}, usage=usage_for(call, route, (100, 30)))
         assert req["reply_schema"]["required"] == ["decisions"]
+        assert "strength of payment evidence" in req["output_instruction"]
         variant_ids.update(row["idea"]["id"] for row in req["ideas"] if row["idea"]["id"].startswith("prism-assay"))
         assert len(variant_ids) == 2, "Both different scout proposals need independently selectable IDs"
         for key in variant_ids:

@@ -586,6 +586,7 @@ def test_each_native_stage_receives_the_same_private_packet(tmp_path, monkeypatc
         if call.role == "reviewer" and req.get("draft", {}).get("schema_") == "spe.plan.v1":
             assert req["draft"]["ideas"][0]["design"]["mission_proposal"] == mission
             assert "earned entitlement" in req["plan_review_checks"]
+            assert "forecasts presented as sales" in req["plan_review_checks"]
             roles.add("plan reviewer")
         reply = original(adapter, call, route, prompt)
         if call.role == "synthesis_editor" and "ideas" in req:

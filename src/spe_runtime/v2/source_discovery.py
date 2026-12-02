@@ -110,6 +110,8 @@ def _plan(port, cycle, candidates, avenues, *, guided_planning):
             "index might locate an original source or test a contrary explanation. Use public topic words "
             "in query that would find that evidence. For demand, distinguish buyers using or paying for "
             "a workload from announcements, software activity, academic papers and tool availability. "
+            "Seek dated orders, renewals or buyer quotes with unit price and paid volume. For model workloads, "
+            "look for same-task comparisons of delivered cost, quality and turnaround. "
             "Search indexes yield leads, not verified facts. A search that offers no answer is valid. "
             "Build a ranked menu of at most six distinct engine/query pairs; select at most three menu "
             "indices to execute. Prefer two different avenues when justified. Select none if none is useful. "

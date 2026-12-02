@@ -196,6 +196,7 @@ def test_new_planner_can_search_public_tenders_without_private_guidance(tmp_path
         if "ted" not in request["public_indexes"]:
             return {"menu": [], "selected": []}
         assert "award" in request["purpose"].lower() and "competition" in request["instructions"].lower()
+        assert "unit price and paid volume" in request["instructions"]
         return {"menu": [{"engine": "ted", "query": public_query,
                           "gap": "Did a public buyer advertise work or award it?",
                           "why": "Inspect the notice type and buyer's published scope."}], "selected": [0]}

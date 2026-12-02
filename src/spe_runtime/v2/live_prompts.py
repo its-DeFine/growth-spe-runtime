@@ -411,6 +411,7 @@ class LivePrompts:
                     " reviewer and proposed reward. A participation proposal must name its venture and terms."
                     " Separate cash, platform rewards and venture rights. Flag unsupported assumptions of"
                     " assignment, authorization, earned entitlement, issuance, or delivery."
+                    " Check the basis for any revenue number and flag forecasts presented as sales."
                 )
         else:
             raise ValueError("Unexpected model role in local SPE cycle")
@@ -501,6 +502,19 @@ class LivePrompts:
                     "gained and stop or revision condition. Unknown pricing, operators, offers or capabilities belong "
                     "in the design and test. Do not turn an unverified lead or owner premise into fact."
                 )
+        if role in SCOUT_ROLES:
+            payload["output_instruction"] += (
+                " Name the payer and billable unit. Cite dated evidence and distinguish paid orders or renewals,"
+                " a buyer's stated willingness to pay, a supplier's list price, and unknown demand."
+                " Where supported, estimate customer sales as paid units times unit price, and Livepeer operator"
+                " fees as routed paid units times operator fee per unit. Give currency, period, sources and"
+                " assumptions. Label scenarios separately from observed sales. If inputs are missing, say which"
+                " revenue is unknown and how to test it. Keep incentives separate from customer payments."
+                " For model workloads compare a smaller specialist model, a larger model and the buyer's current"
+                " method on the same job. Compare cost per accepted result including retries and human correction"
+                " at the required quality and deadline. State what would make the larger model lose or win and"
+                " which comparisons still need measurement."
+            )
         if creative and role == "synthesis_editor" and schema is _EditorReply:
             payload["output_instruction"] += (
                 " Return decisions for every supplied candidate, keyed by its selection_id when present or idea.id. "
@@ -508,6 +522,7 @@ class LivePrompts:
                 "For merged give the retained key in merge_into. Distinguish different arrangements for the same buyer. "
                 "Keep testable exploratory options as well as established ones. Evaluate the proposed demand path, "
                 "repeat use, participant incentives, material costs and what would change your conclusion. "
+                "Explain how the strength of payment evidence and the buyer's alternatives affect selection. "
                 "Leave proposed_terms empty for research. A plan or an incentive proposal grants no authority."
             )
         if creative and (role == "challenger" or (role == "reviewer" and self.admission.kind == "opportunity")):
