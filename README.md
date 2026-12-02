@@ -2,6 +2,8 @@
 
 The Growth SPE uses evidence to decide which ideas for growing Livepeer demand deserve a test. This Python runtime prepares that decision for human review. For example, two repeat captioning jobs might suggest buyer demand. If credits paid for both jobs, the reason to expand changes. You can see that decision change in the [offline demo](docs/OVERVIEW.md#run-the-offline-demo).
 
+The first completed run proposed tests for [Lao subtitles and microscope focus checks](docs/WORKLOAD-EXAMPLES.md). Each example identifies who might pay, what they would buy and what evidence would justify proceeding.
+
 ## From evidence to a plan
 
 One cycle has three human decisions. The owner chooses which claims to accept, which opportunities to pursue, and which plan recommendations and research tests to keep.
