@@ -38,6 +38,7 @@ from .opportunity_scouts import SCOUT_ROLES, SHORTLIST_NODE
 from .private_context import (
     PROFILE, IncompleteContext, binding_path, bound_pin, external_location, freeze_packet, pinned_packet, route_identity,
 )
+from . import edition_progress
 from .provider_routing import RoutedAdapter
 from .qualified_worker import (
     Runtime,
@@ -280,6 +281,7 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None, *
                 if gate.channel != "human_approval":
                     raise ValueError(f"Unexpected pending input: {gate.channel}")
                 last = gate.token
+                edition_progress.emit(stage=runtime.admissions[key].kind, operation="awaiting_owner_review")
                 path = report.parent / "pending-review.json"
                 subject = (
                     values["artifact"].pin
@@ -407,6 +409,8 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
     context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
     scope = workflow_identity(config.server.namespace, "knowledge", context)
     step = "source-discovery" if discovery else "source-selection"
+    edition_progress.emit(stage="knowledge", operation="source_discovery" if discovery else "source_selection",
+                          scope=scope)
     if existing_only:
         path = state / "activity-journal.db"
         if not path.is_file():
@@ -607,6 +611,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 flush=True,
             )
         if not current.get("stages"):
+            edition_progress.emit(stage="knowledge", operation="source_collection")
             prior_reviews = (state / "source-selection.json", state / "source-discovery.json")
             if owner_review or any(path.exists() and read(path)["cycle"] == cycle for path in prior_reviews):
                 snapshots = saved_snapshots(state, cycle, catalog)
@@ -630,6 +635,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 owner_review.check_cycle(current)
             context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
             if catalog == GPU_MARKET_CATALOG:
+                edition_progress.emit(stage="knowledge", operation="world_research")
                 prepare_world_research(template, state, current, snapshots, selection, context)
             manifest = knowledge(
                 state,
@@ -656,6 +662,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
         try:
             result = previous = None
             for kind in ("knowledge", "opportunity", "plan"):
+                edition_progress.emit(stage=kind, operation="stage_workflow")
                 key = current["stages"].get(kind)
                 if key is None:
                     if owner_review:
@@ -677,6 +684,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 runtime = Runtime(active, tracer=provider.get_tracer("spe-runtime"))
                 runtime.reports.preview_config = template.resolve()
                 runtime.check()
+                edition_progress.emit(scope=runtime.workflow_id(previous))
                 report = runtime.reports.path / digest(runtime.cycle_key(previous)) / "report.html"
                 with worker_lease(state):
                     async with make_worker(client, server.task_queue, runtime.handler()):
@@ -775,7 +783,9 @@ def main():
     parser.add_argument("--v1", action="store_true", help="Require a bound private context before starting or resuming")
     parser.add_argument("--expected-cycle", help="Resume only this reserved cycle, including older pending intake")
     parser.add_argument("--new", action="store_true", help="Start a fresh cycle after inspecting a closed run")
+    parser.add_argument("--progress-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    edition_progress.writer = args.progress_fd
     os.umask(0o077)
     try:
         asyncio.run(run_cycle(args.config, collect_only=args.collect_only, select_sources_only=args.select_sources,
@@ -784,6 +794,7 @@ def main():
     except KeyboardInterrupt:
         sys.exit("Stopped local worker. Rerun the command to resume the same pending cycle.")
     except (ValueError, OSError, RuntimeError, RPCError) as exc:
+        edition_progress.emit(reason=edition_progress.failure(exc))
         sys.exit(str(exc))
 
 

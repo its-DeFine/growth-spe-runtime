@@ -1,4 +1,4 @@
-"""All transport responses are recorded stand-ins; no subprocess or HTTP model call."""
+"""Recorded provider responses; subprocess fixtures never contact an external model."""
 
 import asyncio
 import fcntl
@@ -19,15 +19,20 @@ import pytest
 from temporalio.testing import ActivityEnvironment
 
 from spe_runtime.contracts import digest
-from spe_runtime.v2.live_inputs import RUBRIC as EVIDENCE_RUBRIC
-from spe_runtime.v2.opportunity_triage import RUBRIC as OPPORTUNITY_RUBRIC
-
 from spe_runtime.v2.execution import Workload
+from spe_runtime.v2.live_inputs import RUBRIC as EVIDENCE_RUBRIC
 from spe_runtime.v2.model_port import AdapterNotConfigured, CallIdConflict, CostGateClosed, ModelCall
 from spe_runtime.v2.native_worker import ActivityJournal, ActivityWorker
 from spe_runtime.v2.native_workflow import StepInput
+from spe_runtime.v2.opportunity_triage import RUBRIC as OPPORTUNITY_RUBRIC
 from spe_runtime.v2.provider_ledger import Budget, ProviderLedger
-from spe_runtime.v2.provider_routing import ModelRouting, RoutedAdapter, prompt_for, usage_for
+from spe_runtime.v2.provider_routing import (
+    ModelRouting,
+    ProviderCompletionError,
+    RoutedAdapter,
+    prompt_for,
+    usage_for,
+)
 
 
 @pytest.mark.parametrize("pin", [EVIDENCE_RUBRIC, OPPORTUNITY_RUBRIC])
@@ -119,6 +124,7 @@ def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, s
         assert body not in kwargs["input"] and REQUEST["question"] in kwargs["input"]
         assert "--no-session-persistence" in argv or "--ephemeral" in argv
         assert "SPE_TEST_OPENAI" not in kwargs["env"]
+        assert kwargs["timeout"] == (600 if options.get("reasoning_effort") == "xhigh" else 120)
         if name == "codex":
             assert argv[argv.index("-m") + 1] == route_config.providers["codex"].model
             overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
@@ -155,6 +161,97 @@ def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, s
     assert captures == [name] and reply.output == {"recorded": True}
     assert reply.usage.tokens.input_tokens == 10 and reply.usage.tokens.output_tokens == 2
     assert reply.usage.cost.state == "unknown"
+
+
+# Recorded from codex-cli 0.173.0 against an isolated loopback Responses SSE endpoint.
+# Only the synthetic thread identifier changes. Progress and last-message text are not usage receipts.
+NATIVE_TURN = (
+    {"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": '{"recorded":true}'}},
+    {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                                         "output_tokens": 2, "reasoning_output_tokens": 0}},
+)
+
+
+@pytest.mark.parametrize("case,code", [
+    ("slow", None), ("terminal-before-timeout", None), ("partial", "provider_cli_timeout"),
+    ("missing-usage-timeout", "provider_cli_timeout"), ("mixed-turns", "provider_cli_timeout"),
+    ("nonzero", "provider_cli_nonzero_exit"), ("not-installed", "provider_cli_unavailable"),
+    ("missing-terminal", "provider_completion_unconfirmed"), ("invalid-output", "provider_reply_invalid"),
+])
+def test_subscription_process_completion_and_retained_accounting(tmp_path, monkeypatch, case, code):
+    routing = config().model_dump(mode="json")
+    routing["providers"]["codex"]["reasoning_effort"] = "xhigh"
+    adapter = RoutedAdapter(ModelRouting.model_validate(routing), enabled=True)
+    ledger = ProviderLedger(tmp_path / "calls.db", adapter, Budget(stage_tokens=1000, monthly_tokens=1000))
+    worker = tmp_path / "codex"
+    tape = list(NATIVE_TURN)
+    if case in ("partial", "missing-terminal"):
+        tape.pop()
+    elif case == "mixed-turns":
+        tape = tape + tape
+    elif case == "missing-usage-timeout":
+        tape[-1] = {"type": "turn.completed"}
+    elif case == "invalid-output":
+        tape[2] = {"type": "item.completed", "item": {"type": "agent_message", "text": "private-invalid-body"}}
+    if case != "not-installed":
+        worker.write_text(f"""#!{sys.executable}
+import sys, time
+assert sys.stdin.read()
+print("private-stderr", file=sys.stderr, flush=True)
+if {case!r} == "slow":
+    time.sleep(.55)
+print({chr(10).join(json.dumps(row) for row in tape)!r}, flush=True)
+if {case!r} in ("partial", "terminal-before-timeout", "mixed-turns", "missing-usage-timeout"):
+    time.sleep(10)
+sys.exit(27 if {case!r} == "nonzero" else 0)
+""")
+        worker.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    actual_run = subprocess.run
+    deadlines = []
+
+    def scaled_run(argv, **kwargs):
+        # Exercise real pipes, process kill, return code and TimeoutExpired.stdout.
+        # The former 120 seconds scale to .30s; the xhigh 600 seconds scale to 1.50s.
+        deadlines.append(kwargs["timeout"])
+        kwargs["timeout"] = kwargs["timeout"] / 400 if case == "slow" else .45
+        return actual_run(argv, **kwargs)
+
+    monkeypatch.setattr("spe_runtime.v2.provider_routing.subprocess.run", scaled_run)
+
+    def invoke(call_id="native"):
+        return ledger.scoped("knowledge").call("desk_analyst", REQUEST, call_id=call_id)
+
+    if code:
+        with pytest.raises(ProviderCompletionError) as error:
+            invoke()
+        assert error.value.code == code and "private-" not in str(error.value)
+        with pytest.raises(CostGateClosed, match="call_outcome_unknown"):
+            invoke()
+        with pytest.raises(CostGateClosed, match="previous_usage_unresolved_or_above_bound"):
+            invoke("later")
+    else:
+        result = invoke()
+        assert result.output == {"recorded": True}
+        assert (result.usage.tokens.input_tokens, result.usage.tokens.output_tokens) == (10, 2)
+        assert invoke() == result
+    assert deadlines == [600]
+
+
+def test_provider_wait_obeys_remaining_temporal_activity_deadline():
+    from spe_runtime.v2.provider_routing import subscription_timeout
+
+    route = config().providers["codex"].model_copy(update={"reasoning_effort": "xhigh"})
+    env = ActivityEnvironment()
+    now = datetime.now(UTC)
+    env.info = replace(env.info, started_time=now - timedelta(seconds=40), scheduled_time=now - timedelta(seconds=50),
+                       start_to_close_timeout=timedelta(seconds=150), schedule_to_close_timeout=timedelta(seconds=200))
+    assert 105 < env.run(subscription_timeout, route) <= 110
+    env.info = replace(env.info, start_to_close_timeout=timedelta(seconds=15))
+    with pytest.raises(ProviderCompletionError, match="activity deadline expired"):
+        env.run(subscription_timeout, route)
 
 
 class RecordedMeterAdapter(RoutedAdapter):
@@ -288,6 +385,119 @@ def test_lost_reply_reservation_blocks_after_sigkill_and_month_rollover(tmp_path
     assert not adapter.sent
     with closing(ledger.connect()) as db:
         assert db.execute("SELECT id,usage,reply FROM provider_calls").fetchall() == [("uncertain", None, None)]
+
+
+@pytest.fixture
+def lost_discovery(tmp_path, monkeypatch):
+    from spe_runtime.v2.source_discovery import _ask
+
+    stage, cycle = "knowledge", "fixture-cycle"
+    original = digest(cycle) + ":choose_discovery_searches"
+    adapter = RecordedMeterAdapter()
+    clock = lambda: datetime(2027, 2, 1, tzinfo=UTC)
+    budget = Budget(stage_tokens=1064, monthly_tokens=1168)
+    ledger = ProviderLedger(tmp_path / "ledger.db", adapter, budget, clock=clock)
+    for i in range(5):
+        call(ledger, stage, f"confirmed-{i}")
+
+    def discover(active=ledger, **changes):
+        return _ask(active.scoped(stage), cycle, "choose_discovery_searches", **changes)
+
+    with monkeypatch.context() as patch:
+        def lost(*args):
+            raise AdapterNotConfigured("provider_cli_timeout")
+        patch.setattr(adapter, "invoke_route", lost)
+        with pytest.raises(AdapterNotConfigured, match="provider_cli_timeout"):
+            discover()
+    with closing(ledger.connect()) as db:
+        old = db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall()
+    assert len(old) == 6 and old[-1][1] == original and old[-1][5:] == (None, None, None)
+    terms = (stage, original, old[-1][3], "2027-02", 272)
+    return ledger, adapter, discover, old, terms
+
+
+def test_operator_replaces_only_bound_research_once_and_carries_full_reserve(lost_discovery):
+    ledger, adapter, discover, old, terms = lost_discovery
+    stage, original, fingerprint, month, reserve = terms
+    with pytest.raises(CostGateClosed, match="call_outcome_unknown"):
+        discover()
+    for bad in [(stage, original, "a" * 64, month, reserve), ("other", *terms[1:]),
+                (stage, original, fingerprint, "2027-01", reserve), (*terms[:-1], reserve - 1),
+                (stage, "confirmed-0", fingerprint, month, reserve)]:
+        with pytest.raises(ValueError):
+            ledger.authorize_research_replacement(*bad)
+    replacement = ledger.authorize_research_replacement(*terms)
+    assert replacement != original
+    with pytest.raises(CallIdConflict):
+        discover(changed=True)
+    with pytest.raises(ValueError, match="reserved"):
+        call(ledger, stage, replacement)
+    with pytest.raises(CostGateClosed, match="previous_usage_unresolved"):
+        call(ledger, "another", "cannot-go-first")
+    # Identical run after a restart: five confirmed inputs are served locally.
+    ledger = ProviderLedger(ledger.path, adapter, ledger.budget, clock=ledger.clock)
+    for i in range(5):
+        call(ledger, stage, f"confirmed-{i}")
+    for _ in range(2):
+        assert ledger.authorize_research_replacement(*terms) == replacement
+        assert discover(ledger) == {"recorded": True}
+    assert adapter.sent == [*(f"confirmed-{i}" for i in range(5)), replacement]
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        call(ledger, stage, "held-in-stage")
+    call(ledger, "another", "monthly-fits")
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        call(ledger, "third", "monthly-full")
+    with closing(ledger.connect()) as db:
+        rows = db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall()
+        assert rows[:6] == old and rows[6][1] == replacement
+        assert json.loads(rows[6][5])["invocation_id"] == replacement
+        assert db.execute("SELECT * FROM research_replacements").fetchall() == [(*terms, replacement)]
+    ledger.clock = lambda: datetime(2027, 3, 1, tzinfo=UTC)
+    assert discover(ledger) == {"recorded": True}
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        call(ledger, stage, "same-stage-next-month")
+    call(ledger, "third", "new-month")
+
+
+def test_authorized_replacement_never_redispatches_after_a_second_lost_reply(lost_discovery, monkeypatch):
+    ledger, adapter, discover, old, terms = lost_discovery
+    replacement = ledger.authorize_research_replacement(*terms)
+
+    def lost(model_call, route, prompt):
+        adapter.sent.append(model_call.call_id)
+        raise AdapterNotConfigured("provider_completion_unconfirmed")
+    monkeypatch.setattr(adapter, "invoke_route", lost)
+    with pytest.raises(AdapterNotConfigured):
+        discover()
+    assert ledger.authorize_research_replacement(*terms) == replacement
+    with pytest.raises(CostGateClosed, match="replacement_outcome_unknown"):
+        discover()
+    ledger.clock = lambda: datetime(2027, 3, 1, tzinfo=UTC)
+    with pytest.raises(CostGateClosed, match="previous_usage_unresolved"):
+        call(ledger, "next", "hold")
+    with closing(ledger.connect()) as db:
+        rows = db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall()
+        assert rows[:6] == old and rows[-1][1] == replacement and rows[-1][5:] == (None, None, None)
+    assert adapter.sent.count(replacement) == 1
+
+
+@pytest.mark.parametrize("guard", ["lower_stage_cap", "lower_month_cap", "month_ended", "other_unknown", "other_refusal"])
+def test_other_guards_survive_research_replacement(lost_discovery, guard):
+    ledger, adapter, discover, old, terms = lost_discovery
+    ledger.authorize_research_replacement(*terms)
+    if guard == "month_ended":
+        ledger.clock = lambda: datetime(2027, 3, 1, tzinfo=UTC)
+    elif guard in {"lower_stage_cap", "lower_month_cap"}:
+        field = "stage_tokens" if guard == "lower_stage_cap" else "monthly_tokens"
+        ledger.budget = ledger.budget.model_copy(update={field: 1063})
+    else:
+        with closing(ledger.connect()) as db:
+            db.execute("INSERT INTO provider_calls VALUES (?,?,?,?,?,NULL,NULL,?)",
+                       ("other", "unrelated", "2027-01", "a" * 64, "tokens",
+                        "provider_usage_above_bound" if guard == "other_refusal" else None))
+    with pytest.raises(CostGateClosed):
+        discover()
+    assert len(adapter.sent) == 5
 
 
 def test_disabled_live_transport_never_reserves_or_sends(tmp_path):

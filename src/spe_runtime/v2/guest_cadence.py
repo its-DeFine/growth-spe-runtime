@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+import json
 import os
 import signal
+import socket
 import sys
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -21,8 +23,10 @@ from temporalio.client import (
     ScheduleState,
 )
 from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError
 from temporalio.worker import Worker
 
+from . import edition_progress
 from .edition_clock import ADVANCE, DAILY, EditionClock
 from .live_cycle import RunnerBusy, load_cycle, read, runner_lease, scheduled_terminal
 from .private_context import external_location
@@ -90,29 +94,75 @@ class EditionDriver:
         current = read(self.state / "current.json")
         if current["cycle"] != cycle:
             return {"status": "already_processed", "slot": slot, "cycle": cycle}
-        child = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "spe_runtime.v2.live_cycle", "--config", str(self.template),
-            "--v1", "--expected-cycle", cycle, start_new_session=True,
-        )
-        try:
-            while child.returncode is None:
-                activity.heartbeat(cycle)
+        receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
+        with receiver, sender:
+            receiver.setblocking(False)
+            sender.setblocking(False)
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "spe_runtime.v2.live_cycle", "--config", str(self.template),
+                "--v1", "--expected-cycle", cycle, "--progress-fd", str(sender.fileno()),
+                pass_fds=(sender.fileno(),), start_new_session=True,
+            )
+            try:
+                return await self.monitor(child, receiver, cycle, slot)
+            finally:
+                if child.returncode is None:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        await asyncio.wait_for(child.wait(), 5)
+                    except TimeoutError:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        await child.wait()
+
+    async def monitor(self, child, receiver, cycle, slot):
+        status = {"cycle": cycle, "stage": None, "operation": "reserved", "agent_role": None}
+        scope = active_row = reason = None
+        seen = set()
+        info = activity.info()
+        handle = activity.client().get_workflow_handle(info.workflow_id, run_id=info.workflow_run_id)
+        while True:
+            while True:
                 try:
-                    await asyncio.wait_for(child.wait(), 5)
-                except TimeoutError:
-                    continue
-            if child.returncode:
-                # An uncertain provider call, refused context or failed stage needs inspection.
-                raise ApplicationError("Reserved edition stopped. Inspect the private runtime.", non_retryable=True)
-        finally:
-            if child.returncode is None:
-                os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    await asyncio.wait_for(child.wait(), 5)
-                except TimeoutError:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    await child.wait()
-        return {"status": "completed", "slot": slot, "cycle": cycle}
+                    event = json.loads(receiver.recv(2048))
+                except BlockingIOError:
+                    break
+                if "stage" in event:
+                    if event["stage"] != status["stage"]:
+                        scope = None
+                    status.update(stage=event["stage"], agent_role=None, desk=None)
+                    active_row = None
+                    milestone = (event["stage"], event["operation"])
+                    if milestone not in seen:
+                        seen.add(milestone)
+                        try:
+                            await handle.signal(EditionClock.milestone, args=milestone, rpc_timeout=timedelta(seconds=2))
+                        except RPCError:
+                            pass  # The heartbeat and terminal result still report the observed state.
+                if "reason" in event:
+                    # A native stage may subsequently report only a generic stopped state.
+                    reason = reason or event["reason"]
+                if "active_row" in event:
+                    active_row = event["active_row"]
+                    if active_row is not None:
+                        reason = None
+                if "scope" in event:
+                    scope = event["scope"]
+                status.update((k, event[k]) for k in ("operation", "agent_role", "desk") if k in event)
+            status["calls"] = edition_progress.counts(self.state, scope,
+                                                    active_row if child.returncode is None else None)
+            if child.returncode is not None:
+                if child.returncode:
+                    status["reason"] = reason or "stage_error_needs_inspection"
+                    raise ApplicationError(
+                        f"{status['stage'] or 'edition'} / {status['operation']}: {status['reason'].replace('_', ' ')}",
+                        status, non_retryable=True,
+                    )
+                return {"status": "completed", "slot": slot, "cycle": cycle, "progress": status}
+            activity.heartbeat(dict(status))
+            try:
+                await asyncio.wait_for(child.wait(), 2)
+            except TimeoutError:
+                continue
 
 
 async def register(client, queue, anchor=None):
@@ -159,7 +209,8 @@ async def serve(template, anchor):
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stopped.set)
-    async with Worker(client, task_queue=schedule.id, workflows=[EditionClock], activities=[driver.advance]):
+    async with Worker(client, task_queue=schedule.id, workflows=[EditionClock], activities=[driver.advance],
+                      max_heartbeat_throttle_interval=timedelta(seconds=5)):
         await stopped.wait()
 
 

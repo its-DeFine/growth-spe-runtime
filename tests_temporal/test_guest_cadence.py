@@ -13,6 +13,7 @@ from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleInt
 from temporalio.testing import WorkflowEnvironment
 from test_goals_budget import configure_first_cycle, first_cycle_inputs
 from test_live_cycle import snapshot
+from test_providers import lost_discovery  # noqa: F401 - interrupted provider ledger fixture
 from test_qualified_worker import authority  # noqa: F401
 
 from spe_runtime.public_sources import ENDPOINTS
@@ -209,3 +210,153 @@ def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(t
                     await asyncio.wait_for(service.wait(), 15)
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(not shutil.which("temporal"), reason="requires the installed Temporal CLI")
+def test_scheduled_failure_keeps_real_provider_progress_in_temporal(tmp_path, authority, monkeypatch):  # noqa: F811
+    from temporalio.client import WorkflowFailureError
+    from temporalio.worker import Worker
+    from test_live_source_review import saved_public_intake
+    from spe_runtime.v2.live_inputs import source_rights, knowledge_context
+    from spe_runtime.v2.research_notebook import Notebook
+    from spe_runtime.v2.truth_loop import scope_of
+
+    template = configure_first_cycle(tmp_path, authority)
+    config = live_cycle.read(template)
+    config.update(source_catalog="livepeer-7", private_context_file="context.json")
+    state = live_cycle.private_dir(template.parent / "state")
+    current = live_cycle.load_cycle(state, private_v1=True)
+    cycle = current["cycle"]
+    private = "FICTIONAL-NOTE-MUST-STAY-PRIVATE"
+    packet = template.parent / "context.json"
+    packet.write_text(json.dumps({"context_id": "fiction", "context_version": "1", "classification": "private",
+                                 "sources": [{"id": "fixture"}], "premises": [private]}))
+    packet.chmod(0o600)
+    saved_public_intake(state, cycle, current["started"], policy_revision=source_rights("livepeer-7").sha256)
+    book = Notebook(state, scope_of("default", knowledge_context(cycle, datetime.fromisoformat(current["started"]))))
+    book.save_source_update(0, text=private, share=True)
+    executable = tmp_path / "codex"
+    executable.write_text(f"""#!{sys.executable}
+import json,sys,time
+from pathlib import Path
+q=json.loads(sys.stdin.read().split("\\n",1)[1])
+task=q['task']
+if task=='select_public_sources':
+    out={{'rows':[[r['index'],'context','livepeer','Fictional background.'] for r in q['candidates_as_data']]}}
+elif task=='choose_public_research_avenues':
+    out={{'prioritize':[],'deprioritize':[]}}
+elif task=='plan_public_discovery':
+    out={{'menu':[{{'engine':'hn','query':'video workflows','gap':'User need','why':'Inspect a public report'}}],'selected':[0]}}
+elif task=='choose_discovery_searches':
+    Path({str(tmp_path / 'invoked')!r}).touch()
+    while not Path({str(tmp_path / 'release')!r}).exists(): time.sleep(0.05)
+    sys.stderr.write({private!r})
+    sys.exit(0)
+else: sys.exit(1)
+print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':json.dumps(out)}}}}))
+print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':30,'output_tokens':12}}}}))
+""")
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    async def run():
+        async with await WorkflowEnvironment.start_local(dev_server_existing_path=shutil.which("temporal"),
+                                                         ip="127.0.0.1") as env:
+            config["server"]["address"] = env.client.service_client.config.target_host
+            live_cycle.save(template, config)
+            driver = clock.EditionDriver(template)
+            queue = "fixture-clock-progress"
+            async with Worker(env.client, task_queue=queue, workflows=[clock.EditionClock], activities=[driver.advance],
+                              max_heartbeat_throttle_interval=timedelta(milliseconds=100)):
+                anchor = datetime.now(UTC) - timedelta(seconds=1)
+                schedule = await env.client.create_schedule("fixture-progress", Schedule(
+                    action=ScheduleActionStartWorkflow(clock.EditionClock.run, anchor.isoformat(),
+                                                       id="fixture-first", task_queue=queue),
+                    spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(days=3))])))
+                await schedule.trigger()
+                try:
+                    async with asyncio.timeout(18):
+                        while not (tmp_path / "invoked").exists():
+                            await asyncio.sleep(.1)
+                        action, = (await schedule.describe()).info.running_actions
+                        tick = env.client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
+                        for _ in range(70):
+                            desc = await tick.describe()
+                            activity_info, = desc.raw_description.pending_activities
+                            details = await env.client.data_converter.decode(activity_info.heartbeat_details.payloads)
+                            if details and isinstance(details[0], dict) and details[0].get("operation") == "choose_discovery_searches":
+                                break
+                            await asyncio.sleep(.1)
+                finally:
+                    (tmp_path / "release").touch()
+                with pytest.raises(WorkflowFailureError) as stopped:
+                    await asyncio.wait_for(tick.result(), 15)
+                cause = stopped.value.cause.cause
+                assert cause.details, "The failed scheduled activity discarded every detail."
+                failed, = cause.details
+                assert failed["stage"] == "knowledge" and failed["operation"] == "choose_discovery_searches"
+                assert failed["agent_role"] == "desk_analyst"
+                assert failed["calls"] == {"received": 3, "in_flight": 0, "uncertain": 1}
+                assert failed["reason"] == "provider_completion_unconfirmed"
+                assert details[0]["calls"] == {"received": 3, "in_flight": 1, "uncertain": 0}
+                history = await tick.fetch_history()
+                assert private not in history.to_json() and "video workflows" not in history.to_json()
+                milestones = []
+                for event in history.events:
+                    if event.HasField("workflow_execution_signaled_event_attributes"):
+                        signal = event.workflow_execution_signaled_event_attributes
+                        if signal.signal_name == "spe.edition-milestone.v1":
+                            milestones.append(await env.client.data_converter.decode(signal.input.payloads))
+                assert ["knowledge", "source_selection"] in milestones
+                assert ["knowledge", "source_discovery"] in milestones
+                visible = json.dumps([details, failed, milestones, str(cause)])
+                assert all(value not in visible for value in (private, "video workflows", str(tmp_path)))
+
+    asyncio.run(run())
+
+@pytest.mark.parametrize("loses_reply", [False, True])
+def test_progress_preserves_original_hold_and_separate_replacement_status(lost_discovery, monkeypatch, loses_reply):
+    from contextlib import closing
+    from spe_runtime.v2 import edition_progress
+    from spe_runtime.v2.model_port import AdapterNotConfigured
+
+    ledger, adapter, discover, _, terms = lost_discovery
+    state = ledger.path.parent
+    (state / "provider-ledger.db").symlink_to(ledger.path)
+    assert "research_replacements" not in edition_progress.counts(state, terms[0], None)
+    replacement_id = ledger.authorize_research_replacement(*terms)
+
+    def status(active_row=None):
+        summary = edition_progress.counts(state, terms[0], active_row)
+        replacement, = summary["research_replacements"]
+        assert replacement["original_tokens_held"] == terms[-1]
+        assert replacement["original_measured_tokens"] is None
+        return summary, replacement
+
+    before, replacement = status()
+    assert before["received"] == 5 and before["uncertain"] == 1
+    assert replacement["status"] == "authorized" and replacement["measured_tokens"] is None
+    invoke = adapter.invoke_route
+
+    def invoke_replacement(call, route, prompt):
+        with closing(ledger.connect()) as db:
+            rowid, = db.execute("SELECT rowid FROM provider_calls WHERE scope=? AND id=?",
+                                (terms[0], replacement_id)).fetchone()
+        live, replacement = status(rowid)
+        assert (live["received"], live["in_flight"], live["uncertain"]) == (5, 1, 1)
+        assert replacement["status"] == "in_flight" and replacement["measured_tokens"] is None
+        if loses_reply:
+            raise AdapterNotConfigured("fixture lost response")
+        return invoke(call, route, prompt)
+
+    monkeypatch.setattr(adapter, "invoke_route", invoke_replacement)
+    if loses_reply:
+        with pytest.raises(AdapterNotConfigured, match="lost response"):
+            discover()
+        after, replacement = status()
+        assert (after["uncertain"], replacement["status"], replacement["measured_tokens"]) == (2, "uncertain", None)
+    else:
+        discover()
+        after, replacement = status()
+        assert (after["received"], after["uncertain"], replacement["status"]) == (6, 1, "completed")
+        assert replacement["measured_tokens"] == sum(adapter.counts)

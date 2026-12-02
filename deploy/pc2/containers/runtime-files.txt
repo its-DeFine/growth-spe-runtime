@@ -25,6 +25,7 @@ src/spe_runtime/v2/claim_preview.py
 src/spe_runtime/v2/contracts.py
 src/spe_runtime/v2/design_workflow.py
 src/spe_runtime/v2/edition_clock.py
+src/spe_runtime/v2/edition_progress.py
 src/spe_runtime/v2/eval_experiments.py
 src/spe_runtime/v2/evaluation.py
 src/spe_runtime/v2/execution.py

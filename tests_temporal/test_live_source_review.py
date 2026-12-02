@@ -26,7 +26,7 @@ from spe_runtime.v2.source_selection import source_candidates
 from spe_runtime.v2.truth_loop import scope_of
 
 
-def saved_public_intake(state, cycle, when, *, archived_index=False):
+def saved_public_intake(state, cycle, when, *, archived_index=False, policy_revision="fixture"):
     def upstream(req):
         url = str(req.url)
         if url == ENDPOINTS["docs"]:
@@ -50,7 +50,7 @@ def saved_public_intake(state, cycle, when, *, archived_index=False):
             ]}}
         return httpx.Response(200, json=body)
 
-    policies = {s: SourcePolicy(s, "fixture", "research", True, expires_at="2099-01-01T00:00:00Z")
+    policies = {s: SourcePolicy(s, policy_revision, "research", True, expires_at="2099-01-01T00:00:00Z")
                 for s in ENDPOINTS}
     store = Store(state / "public-sources.db")
     with closing(store.db), httpx.Client(transport=httpx.MockTransport(upstream)) as client:

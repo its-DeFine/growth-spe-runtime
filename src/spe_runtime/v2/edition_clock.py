@@ -12,6 +12,14 @@ ADVANCE = "spe.advance-edition.v1"
 
 @workflow.defn(name=DAILY)
 class EditionClock:
+    @workflow.signal(name="spe.edition-milestone.v1")
+    def milestone(self, stage: str, operation: str) -> None:
+        if stage in ("knowledge", "opportunity", "plan") and operation in (
+            "source_collection", "source_selection", "source_discovery", "world_research",
+            "stage_workflow", "awaiting_owner_review",
+        ):
+            workflow.set_current_details(f"{stage.title()} · {operation.replace('_', ' ')}")
+
     @workflow.run
     async def run(self, anchor: str) -> dict:
         attributes = workflow.info().typed_search_attributes

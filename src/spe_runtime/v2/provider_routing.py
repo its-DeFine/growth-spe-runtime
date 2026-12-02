@@ -7,11 +7,13 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
 import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
+from temporalio import activity
 
 from .contracts import ID, Closed, Pin
 from .evaluation import CostCeiling, CostUsage, TokenUsage, UsageRecord
@@ -20,6 +22,48 @@ from .review_rubrics import EVIDENCE_CRITERIA, EVIDENCE_RUBRIC, OPPORTUNITY_CRIT
 
 EnvRef = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 Positive = Annotated[int, Field(gt=0)]
+
+
+class ProviderCompletionError(AdapterNotConfigured):
+    """A safe transport classification; native output can contain private material."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+def subscription_timeout(route: ProviderRoute) -> float:
+    seconds = 600 if route.transport == "codex" and route.reasoning_effort == "xhigh" else 120
+    if activity.in_activity():
+        info = activity.info()
+        now = datetime.now(UTC)
+        for started, limit in ((info.started_time, info.start_to_close_timeout),
+                               (info.scheduled_time, info.schedule_to_close_timeout)):
+            if limit is not None:
+                seconds = min(seconds, (started + limit - now).total_seconds())
+    if seconds <= 0:
+        raise ProviderCompletionError("provider_cli_timeout", "The activity deadline expired before CLI dispatch")
+    return seconds
+
+
+def codex_completion(output: str | bytes, *, interrupted=False) -> tuple[str, tuple[int, int] | None] | None:
+    events = [json.loads(line) for line in output.splitlines() if line.strip()]
+    types = [event["type"] for event in events]
+    if interrupted:
+        boundaries = [kind for kind in types if kind.startswith(("thread.", "turn.")) or kind == "error"]
+        if (boundaries != ["thread.started", "turn.started", "turn.completed"]
+                or types[-1] != "turn.completed"):
+            return None
+        events = events[types.index("turn.started") + 1:]
+    turn = next((event for event in reversed(events) if event["type"] == "turn.completed"), None)
+    message = next((event["item"]["text"] for event in reversed(events)
+                    if event["type"] == "item.completed" and event["item"]["type"] == "agent_message"), None)
+    if turn is None or message is None:
+        return None
+    counts = token_counts(turn.get("usage") or {}, "input_tokens", "output_tokens")
+    if interrupted and (counts is None or not isinstance(json.loads(message), dict)):
+        return None
+    return message, counts
 
 
 def environment(ref: str) -> str:
@@ -152,8 +196,10 @@ class RoutedAdapter:
         prompt = prompt_for(request)
         try:
             return self.invoke_route(call, route, prompt)
-        except (ValueError, KeyError, TypeError, IndexError):
-            raise AdapterNotConfigured(f"{route.transport} returned an invalid provider reply") from None
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            raise ProviderCompletionError(
+                "provider_reply_invalid", f"{route.transport} returned an invalid provider reply"
+            ) from None
 
     def invoke_route(self, call, route, prompt):
         if route.transport in ("codex", "claude"):
@@ -178,30 +224,49 @@ class RoutedAdapter:
             args = ["claude", "-p", "--output-format", "json", "--model", route.model,
                     "--tools", "", "--no-session-persistence", "--setting-sources", "",
                     "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+        timeout = subscription_timeout(route)
         try:
             config_env = {name: os.environ[name] for name in (
                 "HOME", "PATH", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
             ) if name in os.environ}
             with TemporaryDirectory(prefix="spe-subscription-") as cwd:
-                result = subprocess.run(args, input=prompt, text=True, capture_output=True, timeout=120,
+                result = subprocess.run(args, input=prompt, text=True, capture_output=True, timeout=timeout,
                                         check=True, cwd=cwd, env=config_env)
-        except (OSError, subprocess.SubprocessError):
-            raise AdapterNotConfigured(f"{route.transport} did not return a confirmed completion") from None
+        except subprocess.TimeoutExpired as error:
+            # POSIX retains bytes already read from stdout. A completed, measured turn may
+            # reach the pipe before the process hangs during shutdown. Never resend here.
+            if route.transport == "codex" and error.stdout:
+                try:
+                    completed = codex_completion(error.stdout, interrupted=True)
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                    completed = None
+                if completed:
+                    return completed
+            raise ProviderCompletionError(
+                "provider_cli_timeout", f"{route.transport} CLI exceeded its {timeout:g}s total deadline"
+            ) from None
+        except subprocess.CalledProcessError as error:
+            raise ProviderCompletionError(
+                "provider_cli_nonzero_exit", f"{route.transport} CLI exited with status {error.returncode}"
+            ) from None
+        except OSError:
+            raise ProviderCompletionError("provider_cli_unavailable", f"{route.transport} CLI could not be run") from None
         if route.transport == "claude":
             envelope = json.loads(result.stdout)
             if envelope.get("is_error") or envelope.get("subtype") != "success":
-                raise AdapterNotConfigured("claude did not return a confirmed completion")
+                raise ProviderCompletionError(
+                    "provider_completion_unconfirmed", "claude did not return a confirmed completion"
+                )
             usage = envelope.get("usage") or {}
             extra = (usage.get("cache_creation_input_tokens", 0), usage.get("cache_read_input_tokens", 0))
             return envelope["result"], token_counts(usage, "input_tokens", "output_tokens", extra=extra)
 
-        events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        turn = next((event for event in reversed(events) if event["type"] == "turn.completed"), None)
-        message = next((event["item"]["text"] for event in reversed(events)
-                        if event["type"] == "item.completed" and event["item"]["type"] == "agent_message"), None)
-        if turn is None or message is None:
-            raise AdapterNotConfigured("codex did not return a confirmed completion")
-        return message, token_counts(turn.get("usage") or {}, "input_tokens", "output_tokens")
+        completed = codex_completion(result.stdout)
+        if completed is None:
+            raise ProviderCompletionError(
+                "provider_completion_unconfirmed", "codex did not return a confirmed completion"
+            )
+        return completed
 
     @staticmethod
     def run_api(route: ProviderRoute, prompt: str) -> tuple[str, tuple[int, int] | None]:
