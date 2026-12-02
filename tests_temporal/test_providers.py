@@ -982,3 +982,219 @@ def test_accepted_debit_and_original_hold_still_close_edition_at_cap(measured_ou
     assert status["edition"]["remaining"] == 239
     assert status["month"]["remaining"] == 2639
     assert f.adapter.sent == [f.replacement_id, "bounded-0", "bounded-1", "bounded-2", "bounded-3"]
+
+
+@pytest.fixture
+def standing_edition(private_knowledge_config):
+    from unittest.mock import AsyncMock
+
+    from spe_runtime.v2.edition_budget import decide_supervision, enroll_supervisor
+    from spe_runtime.v2.live_cycle import admit
+    from spe_runtime.v2.live_inputs import knowledge_context, opportunity, pin
+    from spe_runtime.v2.qualified_worker import Runtime, edition_policy
+    from spe_runtime.v2.routes import FinalReviewOutcome
+
+    settings, base = private_knowledge_config
+    base_runtime = Runtime(settings)
+    adapter = RecordedMeterAdapter(counts=(95, 6))
+    routes = adapter.routing.model_dump(mode="json")
+    routes["shared_provider"] = "codex"
+    routes["providers"]["codex"].update(max_input_bytes=160, max_input_tokens=360, max_output_tokens=24)
+    routes["roles"].update({r: {"primary": "codex"} for r in ("synthesis_editor", "buyer_scout", "market_transfer_scout")})
+    adapter.routing = ModelRouting.model_validate_json(json.dumps(routes))
+    cfg = json.loads(settings.read_bytes())
+    cfg.update(models=routes, budget={"stage_tokens": 1100, "edition_tokens": 1100, "monthly_tokens": 4000})
+    def make(cycle):
+        started = datetime.now(UTC)
+        current = {"cycle": cycle, "started": started.isoformat()}
+        k = base_runtime.admissions[base].model_copy(update={"cycle_id": cycle, "context": knowledge_context(cycle, started)})
+        parent = k.prior_edition
+        decision = SimpleNamespace(artifact=SimpleNamespace(pin=parent, review=pin("review", "fixture")),
+                                   decision=FinalReviewOutcome.APPROVE, approved_digest=parent.sha256)
+        o = opportunity(base_runtime.content, k, {"edition_decision": decision}, {})
+        pins = [admit(settings.parent, cfg, current, m) for m in (k, o)]
+        settings.write_text(json.dumps({**cfg, "admissions": pins}))
+        runtime = Runtime(settings, adapter=adapter)
+        for key in pins:
+            asyncio.run(runtime.start(SimpleNamespace(start_workflow=AsyncMock()), key))
+        editor = runtime.budget_port(o)
+        binding = dict(scope=editor.scope, admission=pins[1], run_id=cycle + "-run", activity_id="editor-activity",
+                       stage="opportunity", step="synthesis_editor", cycle=cycle, policy=edition_policy(runtime.config))
+        def decide(proposal):
+            native = {key: val for key, val in binding.items() if key not in {"policy", "cycle"}}
+            return decide_supervision(runtime, proposal, **native)
+        return SimpleNamespace(config_path=settings, state=runtime.state, runtime=runtime, editor=editor,
+                               scope=editor.scope, cycle=cycle, binding=binding, decide=decide,
+                               prompt={"question": "z" * 145}, call_id="fictional-editor", adapter=adapter, make=make)
+    f = make("first-synthetic-edition")
+    assert enroll_supervisor(settings, f.cycle)["provider_calls"] == 0
+    return f
+
+
+def test_standing_supervisor_issues_one_exact_soft_retry_and_handles_future_measured_reply(standing_edition):
+    from spe_runtime.v2.edition_budget import enroll_supervisor
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    assert len(prompt_for(f.prompt).encode()) > 160
+    # A plain model role cannot propose or grant itself the larger prompt.
+    with pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    with closing(f.runtime.ledger.connect()) as db:
+        assert db.execute("SELECT count(*) FROM provider_calls").fetchone() == (0,)
+    first = f.decide(proposal)
+    assert first == f.decide(proposal)
+    assert (first["status"], first["kind"], first["input_bytes"]) == ("approved", "soft_input", len(prompt_for(f.prompt).encode()))
+    with capture_supervision(**f.binding, resume_proposal=proposal):
+        for ident, prompt in ((f.call_id, {"question": "x"}), ("substitute", f.prompt)):
+            with pytest.raises(CostGateClosed, match="supervisor_resume_mismatch"):
+                f.editor.call("synthesis_editor", prompt, call_id=ident)
+        first_reply = f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+        assert f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id) == first_reply
+    assert f.adapter.sent == [f.call_id]
+
+    # Same installation, freshly qualified later edition, ordinary stored refusal, no repeat send.
+    later = f.make("another-synthetic-edition")
+    later.adapter.counts = (100, 30)
+    with capture_supervision(**later.binding) as notices, pytest.raises(CostGateClosed, match="provider_usage_above_bound"):
+        later.editor.call("synthesis_editor", REQUEST, call_id="measured")
+    measured, = notices
+    decision = later.decide(measured)
+    assert (decision["status"], decision["kind"], decision["measured_output"]) == ("approved", "measured_output", 30)
+    with capture_supervision(**later.binding, resume_proposal=measured):
+        assert later.editor.call("synthesis_editor", REQUEST, call_id="measured").usage.tokens.output_tokens == 30
+        with pytest.raises(CostGateClosed, match="supervisor_resume_mismatch"):
+            later.editor.call("synthesis_editor", REQUEST, call_id="other")
+    assert later.adapter.sent == [f.call_id, "measured"]
+    with closing(later.runtime.ledger.connect()) as db:
+        assert db.execute("SELECT count(*) FROM supervisor_decisions").fetchone() == (2,)
+        assert db.execute("SELECT refusal FROM provider_calls WHERE id='measured'").fetchone() == ("provider_usage_above_bound",)
+    assert enroll_supervisor(later.config_path, later.cycle)["standing_supervisor"]
+
+
+def test_standing_supervisor_denies_hard_bounds_and_unresolved_holds(standing_edition, monkeypatch):
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", {"oversized": "x" * 400}, call_id="too-big")
+    assert not notices
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    def lose(*_):
+        raise AdapterNotConfigured("lost fixture reply")
+    monkeypatch.setattr(f.adapter, "invoke_route", lose)
+    with pytest.raises(AdapterNotConfigured):
+        f.editor.call("buyer_scout", REQUEST, call_id="unknown")
+    decision = f.decide(proposal)
+    assert (decision["status"], decision["reason"]) == ("denied", "unresolved_usage")
+    with capture_supervision(**f.binding, resume_proposal=proposal), pytest.raises(CostGateClosed, match="supervisor_resume_mismatch"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+
+
+def test_standing_supervisor_never_spends_against_new_or_changed_authority(standing_edition):
+    from spe_runtime.v2.edition_budget import decide_supervision
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    native = {key: val for key, val in f.binding.items() if key not in {"policy", "cycle"}}
+    with pytest.raises(ValueError, match="different qualified activity"):
+        decide_supervision(f.runtime, proposal, **{**native, "admission": "unrelated"})
+    f.make("other-current-edition")
+    assert f.decide(proposal)["reason"] == "authority_mismatch"
+    assert not f.adapter.sent
+
+
+@pytest.mark.parametrize("wait_for_capacity", [False, True])
+def test_standing_supervisor_counts_live_sibling_lease_before_deciding(standing_edition, monkeypatch, wait_for_capacity):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from spe_runtime.v2 import edition_budget
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    if wait_for_capacity:
+        f.adapter.counts = (340, 10)
+        f.editor.call("synthesis_editor", REQUEST, call_id="measured-before")
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    physical, release, waiting = Event(), Event(), Event()
+    actual_provider = f.adapter.invoke_route
+    actual_wait = edition_budget.wait_for_provider
+    def hold_seat(*args):
+        physical.set()
+        assert release.wait(4)
+        return actual_provider(*args)
+    def observe_wait(*args):
+        waiting.set()
+        return actual_wait(*args)
+    monkeypatch.setattr(f.adapter, "invoke_route", hold_seat)
+    monkeypatch.setattr(edition_budget, "wait_for_provider", observe_wait)
+    f.adapter.counts = (95, 6)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(f.editor.call, "buyer_scout", REQUEST, call_id="active-scout")
+        try:
+            assert physical.wait(2)
+            decision = pool.submit(f.decide, proposal)
+            if wait_for_capacity:
+                assert waiting.wait(2)
+                with closing(f.runtime.ledger.connect()) as db:
+                    assert db.execute("SELECT count(*) FROM supervisor_decisions").fetchone() == (0,)
+            else:
+                assert decision.result(2)["status"] == "approved"
+                assert not waiting.is_set()
+        finally:
+            release.set()
+        running.result(2)
+        assert decision.result(2)["status"] == "approved"
+
+
+@pytest.mark.parametrize("cap", ["edition", "month"])
+def test_standing_supervisor_refuses_new_exposure_above_ordinary_ceiling(standing_edition, cap):
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    f.adapter.counts = (290, 10)
+    if cap == "month":
+        # Leave 400 tokens in the UTC month. Each earlier edition individually stayed below 1,100.
+        for i in range(4):
+            previous = f.make(f"earlier-fixture-{i}")
+            for j in range(3):
+                previous.editor.call("synthesis_editor", REQUEST, call_id=f"past-{j}")
+        f = f.make("last-fixture")
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    for i in range(1 if cap == "month" else 3):
+        f.editor.call("synthesis_editor", REQUEST, call_id=f"settled-{i}")
+    assert f.decide(proposal)["reason"] == "budget_ceiling"
+    assert f.call_id not in f.adapter.sent
+
+
+def test_supervised_retry_keeps_a_lost_physical_outcome_blocked(standing_edition, monkeypatch):
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    proposal, = notices
+    assert f.decide(proposal)["status"] == "approved"
+    attempts = []
+    def lost(call, *args):
+        attempts.append(call.call_id)
+        raise AdapterNotConfigured("unconfirmed physical reply")
+    monkeypatch.setattr(f.adapter, "invoke_route", lost)
+    with capture_supervision(**f.binding, resume_proposal=proposal):
+        with pytest.raises(AdapterNotConfigured):
+            f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+        with pytest.raises(CostGateClosed, match="call_outcome_unknown"):
+            f.editor.call("synthesis_editor", f.prompt, call_id=f.call_id)
+    assert attempts == [f.call_id]

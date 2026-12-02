@@ -302,6 +302,151 @@ def test_signed_research_only_yes_reaches_opportunity_while_source_fact_stays_pe
         LivePrompts(None, unbound, runtime.content).owner_reviewed_research()
 
 
+@pytest.mark.parametrize("case", ["soft_input", "measured_output", "over_hard", "unknown", "denied"])
+def test_native_bounded_supervisor_resumes_only_the_blocked_model_step(knowledge_review, case):
+    import asyncio
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from conftest import TEMPORAL
+    from support import local_server
+
+    from spe_runtime.v2.edition_budget import enroll_supervisor
+    from spe_runtime.v2.native_worker import make_worker
+    from spe_runtime.v2.provider_routing import ModelRouting, RoutedAdapter
+
+    if not TEMPORAL.is_file():
+        pytest.skip("The local Temporal server is required")
+    initial, knowledge_manifest, record = knowledge_review
+    manifest = opportunity(initial.content, knowledge_manifest, record(None), {})
+    cycle = knowledge_manifest.cycle_id
+    current = {"cycle": cycle, "started": knowledge_manifest.context.cutoff.isoformat()}
+    path = initial.root / "active.json"
+    config = json.loads(path.read_bytes())
+    key = admit(initial.root, config, current, knowledge_manifest)
+    editor_key = admit(initial.root, config, current, manifest)
+    approved_case = case in {"soft_input", "measured_output"}
+    proposed_case = approved_case or case == "denied"
+    sent_case = approved_case or case == "unknown"
+    normal_bytes = 100 if case in {"soft_input", "over_hard", "denied"} else 16000
+    hard_tokens = 101 if case == "over_hard" else 16384
+    route = {"transport": "codex", "model": "fixture-model", "max_input_bytes": normal_bytes,
+             "max_input_tokens": hard_tokens, "max_output_tokens": 64}
+    routing = ModelRouting(providers={"fixture": route}, shared_provider="fixture", roles={
+        role: {"primary": "fixture"} for role in ("desk_analyst", "reviewer", *SCOUT_ROLES, "synthesis_editor",
+                                                  "challenger", "plan_writer")})
+    config.update(admissions=[key, editor_key], models=routing.model_dump(mode="json"),
+                  budget={"stage_tokens": 40000, "edition_tokens": 40000, "monthly_tokens": 80000})
+    path.write_text(json.dumps(config))
+    sent = []
+
+    class Offline(RoutedAdapter):
+        def invoke_route(self, call, route, prompt):
+            assert call.role == "synthesis_editor" and len(prompt.encode()) <= hard_tokens
+            if case == "soft_input":
+                assert len(prompt.encode()) > normal_bytes
+            sent.append((call.call_id, len(prompt.encode())))
+            if case == "unknown":
+                raise RuntimeError("Fixture provider did not return a completion")
+            counts = (17, 73 if case == "measured_output" else 3)
+            return ModelReply(output={"idea_ids": []}, usage=usage_for(call, route, counts))
+
+    def runtime():
+        app = Runtime(path, adapter=Offline(routing, enabled=True))
+        workload = app.workload
+
+        def bound(admission, workflow_id):
+            graph = workload(admission, workflow_id)
+            if admission.kind == "opportunity":
+                # Previous independent scout work is settled; drive the real synthesis editor.
+                graph = replace(graph, steps={**graph.steps, **{role: lambda state: {} for role in SCOUT_ROLES}})
+            return graph
+
+        app.workload = bound
+        return app
+
+    async def run():
+        app = runtime()
+        # Bind the already signed Knowledge input before publishing the active Opportunity configuration.
+        await app.start(SimpleNamespace(start_workflow=AsyncMock()), key)
+        async with local_server(initial.root) as env:
+            handle = await app.start(env.client, editor_key)
+            enroll_supervisor(path, cycle)
+            if case == "denied":
+                # The current admission changed before the decision. Its standing authority no longer applies.
+                current_path = app.state / "current.json"
+                saved = json.loads(current_path.read_bytes())
+                del saved["stages"]["opportunity"]
+                current_path.write_text(json.dumps(saved))
+            first = app.handler()
+            if approved_case:
+                approved = Event()
+                decide = first.decide_model
+
+                def lose_acknowledgment(*args):
+                    result = decide(*args)
+                    assert result["status"] == "approved"
+                    approved.set()
+                    raise RuntimeError("Fixture stopped after the durable decision")
+
+                first.decide_model = lose_acknowledgment
+                async with make_worker(env.client, app.config.server.task_queue, first):
+                    assert await asyncio.to_thread(approved.wait, 8)
+                assert len(sent) == int(case == "measured_output")
+            second = runtime().handler()
+            execute = second.execute
+            lost_reply = []
+
+            def restart_after_receipt(request, context):
+                result = execute(request, context)
+                if approved_case and request.step == "synthesis_editor" and sent and not lost_reply:
+                    lost_reply.append(True)
+                    raise RuntimeError("Fixture stopped after the measured provider reply")
+                return result
+
+            second.execute = restart_after_receipt
+            async with make_worker(env.client, app.config.server.task_queue, second):
+                await asyncio.wait_for(handle.result(), 15)
+            history = await handle.fetch_history()
+            scheduled = {e.event_id: e.activity_task_scheduled_event_attributes for e in history.events
+                         if e.HasField("activity_task_scheduled_event_attributes")}
+            names = [row.activity_type.name for row in scheduled.values()]
+            assert all(names.count("opportunity." + role) == 1 for role in SCOUT_ROLES)
+            assert names.count("spe.supervise-model-step.v1") == int(proposed_case)
+            assert names.count("opportunity.synthesis_editor") == 1 + int(approved_case)
+            with closing(app.ledger.connect()) as db:
+                assert db.execute("SELECT count(*) FROM supervisor_decisions").fetchone() == (int(proposed_case),)
+                assert db.execute("SELECT count(*) FROM provider_calls").fetchone() == (int(sent_case),)
+                if case == "denied":
+                    assert db.execute("SELECT status, reason FROM supervisor_decisions").fetchone() == (
+                        "denied", "authority_mismatch")
+                if case == "unknown":
+                    assert db.execute("SELECT usage,reply FROM provider_calls").fetchone() == (None, None)
+            if approved_case:
+                supervisor = next(row for row in scheduled.values() if row.activity_type.name == "spe.supervise-model-step.v1")
+                assert supervisor.start_to_close_timeout.seconds == 7320
+                assert supervisor.schedule_to_close_timeout.seconds == 7470
+                editor_ids = [row.activity_id for row in scheduled.values() if row.activity_type.name == "opportunity.synthesis_editor"]
+                assert editor_ids[1] == editor_ids[0] + "/supervised-resume"
+                retries = {scheduled[a.scheduled_event_id].activity_id: a.attempt for e in history.events
+                           if e.HasField("activity_task_started_event_attributes") for a in [e.activity_task_started_event_attributes]}
+                assert retries[editor_ids[0] + "/supervisor"] == retries[editor_ids[1]] == 2
+                decision = next(a for e in history.events if e.HasField("activity_task_completed_event_attributes")
+                                for a in [e.activity_task_completed_event_attributes]
+                                if scheduled[a.scheduled_event_id].activity_type.name == "spe.supervise-model-step.v1")
+                proof, = await env.client.data_converter.decode(decision.result.payloads)
+                assert (proof["status"], proof["kind"], proof["reserved_tokens"]) == (
+                    "approved", case, hard_tokens + 64)
+                if case == "soft_input":
+                    assert (proof["soft_bytes"], proof["input_bytes"]) == (normal_bytes, sent[0][1])
+                else:
+                    assert (proof["measured_input"], proof["measured_output"]) == (17, 73)
+
+    asyncio.run(run())
+    assert len(sent) == int(sent_case)
+
+
 def test_legacy_ballot_hash_preserves_old_edition(knowledge_review):
     runtime, manifest, record = knowledge_review
     state = record(None)
@@ -601,3 +746,75 @@ def test_research_prose_and_reviewed_anchors_survive_actual_scout_and_plan(knowl
     assert draft.research[0].knowledge_request == test["free_test"]
     visible = plan_details(draft).split("<details>", 1)[0]
     assert design["test_owner"] in visible and design["checkpoint"] in visible
+
+
+def test_large_opportunity_reviewer_preserves_the_exact_draft_at_the_hard_bound(knowledge_review, monkeypatch):
+    from copy import deepcopy
+    from test_report_deltas import fictional_design
+
+    runtime, manifest, record = knowledge_review
+    admission = opportunity(runtime.content, manifest, record(research()), {})
+    candidates = []
+    for n in range(9):
+        design = deepcopy(fictional_design())
+        for key in ("beneficiary", "constraint", "exchange", "demand_path", "continuity", "test_resources"):
+            design[key] = (f"Compare measurements for the fictional prism {n}. " * 14).strip()
+        candidates.append({"idea": {"id": f"prism-{n}", "version": "1", "sha256": digest(n)},
+                           "world_digest": admission.bundle.world.edition.sha256, "design": design,
+                           "evidence": [admission.edition.charter_ref.model_dump(mode="json")]})
+    body = {"candidates": candidates,
+            "candidate_decisions": [{"origin": f"scout/{n}", "candidate": deepcopy(c), "reason": "A private test."}
+                                    for n, c in enumerate(candidates)],
+            "gaps": [{"candidate": c["idea"], "design": deepcopy(c["design"]), "status": "open",
+                      "additional_evidence": ["Keep every future field."]} for c in candidates]}
+    # Similar future records are not exact duplicates. Their extra content must stay in the packet.
+    body["candidate_decisions"][0]["candidate"]["unmatched"] = "Unverified offer."
+    body["gaps"][1]["design"]["unmatched"] = "An additional constraint."
+    body["candidates"][2]["unknown_scalar"] = True
+    body["candidate_decisions"][2]["candidate"]["unknown_scalar"] = 1
+    body["unrecognized_section"] = {"unknown": 17}
+    original = deepcopy(body)
+    request = {"draft": body, "artifact_digest": digest(body), "evidence_refs": []}
+    captured = []
+
+    def capture(call, route, prompt):
+        captured.append(json.loads(prompt.split("\n", 1)[1]))
+        return ModelReply(output={"outcome": "pass", "findings": []}, usage=usage_for(call, route, (20, 5)))
+
+    ledger = runtime.ledger
+    monkeypatch.setattr(ledger.adapter, "invoke_route", capture)
+    route = ledger.adapter.routing.route("reviewer", "primary")
+
+    def dispatch(hard, scope):
+        routing = ledger.adapter.routing
+        candidate = route.model_copy(update={"max_input_bytes": hard, "max_input_tokens": hard})
+        monkeypatch.setattr(ledger.adapter, "routing", routing.model_copy(
+            update={"providers": {routing.shared_provider: candidate}}))
+        return LivePrompts(ledger.scoped(scope), admission, runtime.content).call("reviewer", request, call_id="review")
+
+    dispatch(250_000, "unpacked")
+    canonical = captured.pop()
+    size = len(prompt_for(canonical).encode())
+    assert canonical["draft"] == original
+    dispatch(size, "exact-bound")
+    assert captured.pop() == canonical
+    dispatch(size - 1, "above-bound")
+    packed = captured.pop()
+    assert len(prompt_for(packed).encode()) < size - 1
+    restored = deepcopy(packed["draft"])
+    for location, target in packed["draft_references"].items():
+        target_value = restored
+        for component in target.lstrip("/").split("/"):
+            target_value = target_value[int(component)] if isinstance(target_value, list) else target_value[component]
+        section, index, field = location.lstrip("/").split("/")
+        assert field not in restored[section][int(index)]
+        restored[section][int(index)][field] = deepcopy(target_value)
+    assert restored == body == original and digest(restored) == packed["artifact_digest"]
+    assert packed["draft"]["candidate_decisions"][0]["candidate"]["unmatched"] == "Unverified offer."
+    assert type(packed["draft"]["candidate_decisions"][2]["candidate"]["unknown_scalar"]) is int
+    assert packed["draft"]["gaps"][1]["design"]["unmatched"] == "An additional constraint."
+    assert {k: v for k, v in packed.items() if k not in ("draft", "draft_references", "draft_reference_instruction")} == {
+        k: v for k, v in canonical.items() if k != "draft"}
+    with pytest.raises(CostGateClosed, match="input_above_configured_bound"):
+        dispatch(1000, "still-too-large")
+    assert not captured

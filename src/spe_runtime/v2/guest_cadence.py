@@ -121,6 +121,7 @@ class EditionDriver:
         status = {"cycle": cycle, "stage": None, "operation": "reserved", "agent_role": None}
         scope = reason = reason_role = None
         active_rows = {}
+        visited_scopes = set()
         seen = set()
         info = activity.info()
         client = activity.client()
@@ -159,6 +160,7 @@ class EditionDriver:
                     status["no_shortlist"] = True
                 if "scope" in event:
                     scope = event["scope"]
+                    visited_scopes.add(scope)
                 if "reason" in event and reason is None:
                     # A later generic stage error must preserve the physical sender's failure and role.
                     reason = event["reason"]
@@ -177,7 +179,10 @@ class EditionDriver:
                             rows.pop(matches[0])
                 status.update((k, event[k]) for k in ("operation", "agent_role", "desk") if k in event)
             calls = edition_progress.counts(self.state, scope, active_rows.get(scope) if child.returncode is None else None,
-                                            include_agents=True)
+                                            include_agents=True, supervisor_scopes=visited_scopes)
+            if calls is not None:
+                for key, message in calls.pop("supervisor_updates", ()):
+                    await publish(key, message)
             status["active_agents"] = calls.pop("active_agents") if calls is not None else None
             status["calls"] = calls
             agents = status["active_agents"] or []

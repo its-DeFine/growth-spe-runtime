@@ -6,7 +6,8 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from copy import copy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from pydantic import Field
 
-from ..contracts import digest
+from ..contracts import canonical, digest
 from . import edition_progress
 from .contracts import Closed
 from .evaluation import CostCeiling, UsageRecord
@@ -42,6 +43,86 @@ from .skeleton import DESK_TIMEOUT, DESKS
 REPLACEMENT_PREFIX = "authorized-replacement:"
 DISCOVERY_CALL = re.compile(r"[0-9a-f]{64}:choose_discovery_searches")
 SCOUT_CALL = re.compile(r"s13a:[0-9a-f]{64}")
+
+
+_supervision = ContextVar("spe_qualified_supervision", default=None)
+
+
+@contextmanager
+def capture_supervision(*, scope, admission, run_id, activity_id, stage, step, cycle, policy, resume_proposal=None):
+    """Installed by the qualified activity wrapper, never populated from model output."""
+    binding = {
+        "scope": scope, "admission": admission, "run_id": run_id, "activity_id": activity_id,
+        "stage": stage, "step": step, "cycle": cycle, "policy": policy,
+    }
+    notices = []
+    token = _supervision.set((binding, notices, resume_proposal))
+    try:
+        yield notices
+    finally:
+        _supervision.reset(token)
+
+
+def supervisor_terms(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='standing_supervisor'").fetchone():
+        return None
+    return db.execute("SELECT policy,terms FROM standing_supervisor WHERE singleton=1").fetchone()
+
+
+def supervisor_binding(db, scope, scopes, call, route):
+    current = _supervision.get()
+    if not current or scope not in scopes or call.slot != "primary":
+        return None
+    binding = current[0]
+    if binding["scope"] != scope or not binding["cycle"]:
+        return None
+    enrolled = supervisor_terms(db)
+    if enrolled is None or enrolled[0] != binding["policy"]:
+        return None
+    terms = json.loads(enrolled[1])
+    if (route.transport not in {"codex", "claude"} or route.price_pin is not None
+            or call.role not in terms["roles"] or route.model_dump(mode="json") != terms["route"]):
+        return None
+    return current
+
+
+def supervisor_request(db, capture, kind, call, fingerprint, route, *, input_bytes=None, receipt=None, usage=None):
+    binding, notices, resume_proposal = capture
+    evidence = {
+        "role": call.role, "input_bytes": input_bytes, "soft_bytes": route.max_input_bytes,
+        "hard_input_tokens": route.max_input_tokens, "output_limit": route.max_output_tokens,
+        "reserved_tokens": route.max_tokens, "measured_input": usage.input_tokens if usage else None,
+        "measured_output": usage.output_tokens if usage else None, "receipt": receipt,
+    }
+    values = (binding["scope"], call.call_id, kind, fingerprint, canonical(binding), canonical(evidence))
+    ident = digest(values)
+    db.execute("INSERT OR IGNORE INTO supervisor_requests VALUES(?,?,?,?,?,?,?)", (ident, *values))
+    prior = db.execute("SELECT id FROM supervisor_requests WHERE scope=? AND call_id=? AND kind=?",
+                       values[:3]).fetchone()
+    if prior != (ident,):
+        return False
+    decision = db.execute("SELECT status FROM supervisor_decisions WHERE request=?", (ident,)).fetchone()
+    if decision is None and ident not in notices:
+        notices.append(ident)
+    return decision == ("approved",) and resume_proposal == ident
+
+
+def check_supervised_dispatch(db, scope, call_id, fingerprint, input_bytes):
+    current = _supervision.get()
+    resume = current[2] if current else None
+    if not supervisor_terms(db):
+        if resume:
+            raise CostGateClosed(["supervisor_resume_mismatch"], "before the call")
+        return
+    prior = db.execute("""SELECT r.id,r.fingerprint,r.binding,r.evidence,d.status
+                          FROM supervisor_requests r LEFT JOIN supervisor_decisions d ON d.request=r.id
+                         WHERE r.scope=? AND r.call_id=? AND r.kind='soft_input'""", (scope, call_id)).fetchone()
+    if resume:
+        if (not prior or prior[0] != resume or prior[1] != fingerprint or prior[2] != canonical(current[0])
+                or json.loads(prior[3])["input_bytes"] != input_bytes or prior[4] != "approved"):
+            raise CostGateClosed(["supervisor_resume_mismatch"], "before the call")
+    elif prior and (prior[1] != fingerprint or not current or prior[2] != canonical(current[0])):
+        raise CostGateClosed(["supervisor_resume_mismatch"], "before the call")
 
 
 class Budget(Closed):
@@ -205,25 +286,24 @@ class ProviderLedger:
             if not self.adapter.enabled:
                 raise AdapterNotConfigured("live model invocation is disabled")
 
-            if len(prompt_for(request).encode()) > min(route.max_input_bytes, route.max_input_tokens):
-                raise CostGateClosed(["input_above_configured_bound"], "before the call")
+            input_bytes = len(prompt_for(request).encode())
+            check_supervised_dispatch(db, scope, call_id, bound, input_bytes)
+            soft_capture = None
+            if input_bytes > min(route.max_input_bytes, route.max_input_tokens):
+                soft_capture = supervisor_binding(db, scope, self.edition_scopes, call, route)
+                if input_bytes > route.max_input_tokens or not soft_capture or call_id.startswith(REPLACEMENT_PREFIX):
+                    raise CostGateClosed(["input_above_configured_bound"], "before the call")
 
             # Hold the full original exposure. Only the exact replacement can run
             # before it succeeds. A second ambiguous attempt still blocks every new call.
             pending = ready_reservations(self.path, db, scope, call_id, lane, month)
-            rows = [(owner, when, unit, usage, refusal, pending.get((owner, ident), (held, None))[0], ident)
-                    for owner, when, unit, usage, refusal, held, ident in self.usage_rows(db, scope, month, call_id)]
             estimate = route.cost_at(route.max_input_tokens, route.max_output_tokens)
             unit = "currency:" + estimate.currency if estimate is not None else "tokens"
-            try:
-                self.admit(scope, month, unit, estimate, route.max_tokens, rows)
-            except CostGateClosed as exc:
-                if not pending or exc.codes != ["projected_usage_above_ceiling"]:
-                    raise
-                settled = [row for row in rows if (row[0], row[6]) not in pending]
-                self.admit(scope, month, unit, estimate, route.max_tokens, settled)
-                raise WaitForProvider(next(iter(pending.values()))[1]) from None
+            self.admit_with_active(db, scope, call_id, month, unit, estimate, route.max_tokens, pending)
             check_dispatch_deadline(deadline)
+            if soft_capture and not supervisor_request(db, soft_capture, "soft_input", call, bound, route,
+                                                        input_bytes=input_bytes):
+                raise CostGateClosed(["input_above_configured_bound"], "before the call")
             # If it dies here or after sending a request, never retry unknown spend.
             lease = leases.enter_context(new_provider_lease(self.path)) if lane is not None else None
             db.execute("BEGIN IMMEDIATE")
@@ -268,6 +348,15 @@ class ProviderLedger:
         if (refusal == "provider_usage_above_bound" and scope in self.edition_scopes
                 and accepted_measured_output(db, scope, reply.call.call_id, requesting_scope=scope)):
             return reply
+        if refusal == "provider_usage_above_bound":
+            route = self.adapter.routing.route(reply.call.role, reply.call.slot)
+            capture = supervisor_binding(db, scope, self.edition_scopes, reply.call, route)
+            if capture:
+                enrolled = supervisor_terms(db)
+                stored = measured_output_evidence(db, scope, reply.call.call_id, enrolled[1])
+                if stored:
+                    supervisor_request(db, capture, "measured_output", reply.call, stored[0], route,
+                                       receipt=stored[1], usage=reply.usage.tokens)
         return checked(reply, refusal)
 
     def usage_rows(self, db, scope, month, call_id):
@@ -288,6 +377,22 @@ class ProviderLedger:
         return [(owner, when, unit, usage, None if refusal == "provider_usage_above_bound"
                  and accepted_measured_output(db, owner, ident, requesting_scope=owner) else refusal, held, ident)
                 for owner, when, unit, usage, refusal, held, ident in rows]
+
+    def admit_with_active(self, db, scope, call_id, month, unit, estimate, token_bound, pending, *, accept_measured=False):
+        rows = []
+        for owner, when, currency, usage, refusal, held, key in self.usage_rows(db, scope, month, call_id):
+            if accept_measured and (owner, key) == (scope, call_id):
+                refusal = None  # Only the separately verified, already charged physical response.
+            held = pending.get((owner, key), (held, None))[0]
+            rows.append((owner, when, currency, usage, refusal, held, key))
+        try:
+            self.admit(scope, month, unit, estimate, token_bound, rows)
+        except CostGateClosed as error:
+            if not pending or error.codes != ["projected_usage_above_ceiling"]:
+                raise
+            settled = [row for row in rows if (row[0], row[6]) not in pending]
+            self.admit(scope, month, unit, estimate, token_bound, settled)
+            raise WaitForProvider(next(iter(pending.values()))[1]) from None
 
     def admit(self, scope, month, unit, estimate, token_bound, rows):
         if any((usage is None and held is None) or refusal for _, _, _, usage, refusal, held, _ in rows):
@@ -329,20 +434,35 @@ class ProviderLedger:
 
 def accepted_measured_output(db, scope, call_id, *, requesting_scope):
     """Recognize an enrolled edition's exact stored physical debit. Never authorize another send."""
-    if requesting_scope != scope or not db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edition_output_rules'"
-    ).fetchone():
+    if requesting_scope != scope:
         return False
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='edition_output_rules'").fetchone():
+        row = db.execute("SELECT terms FROM edition_output_rules WHERE scope=?", (scope,)).fetchone()
+        if row and measured_output_evidence(db, scope, call_id, row[0]):
+            return True
+    enrolled = supervisor_terms(db)
+    if not enrolled:
+        return False
+    decision = db.execute("""
+        SELECT r.fingerprint,r.evidence FROM supervisor_requests r JOIN supervisor_decisions d ON d.request=r.id
+         WHERE r.scope=? AND r.call_id=? AND r.kind='measured_output' AND d.status='approved'
+    """, (scope, call_id)).fetchone()
+    return bool(decision and measured_output_evidence(db, scope, call_id, enrolled[1]) ==
+                (decision[0], json.loads(decision[1])["receipt"]))
+
+
+def measured_output_evidence(db, scope, call_id, terms):
+    """Verify the existing physical call, its metering and original reservation independently of authority."""
     row = db.execute("""
-        SELECT c.fingerprint,c.month,c.usage,c.reply,e.terms,p.tokens
-          FROM provider_calls c JOIN edition_output_rules e ON e.scope=c.scope
-          LEFT JOIN provider_reservations p ON (p.scope,p.id)=(c.scope,c.id)
+        SELECT c.fingerprint,c.month,c.usage,c.reply,p.tokens
+          FROM provider_calls c LEFT JOIN provider_reservations p ON (p.scope,p.id)=(c.scope,c.id)
          WHERE c.scope=? AND c.id=? AND c.unit='tokens' AND c.refusal='provider_usage_above_bound'
            AND c.reply IS NOT NULL AND c.usage IS NOT NULL
     """, (scope, call_id)).fetchone()
     if row is None:
-        return False
-    fingerprint, month, raw_usage, raw_reply, terms, physical = row
+        return None
+    fingerprint, month, raw_usage, raw_reply, physical = row
+    evidence = (fingerprint, digest([scope, call_id, *row]))
     try:
         terms = json.loads(terms)
         role_route = ProviderRoute.model_validate_json(json.dumps(terms["route"]))
@@ -355,16 +475,16 @@ def accepted_measured_output(db, scope, call_id, *, requesting_scope):
                 or tokens.state != "measured" or reply.usage != observed
                 or observed != usage_for(call, role_route, (tokens.input_tokens, tokens.output_tokens))
                 or digest({"call": call.model_dump(mode="json"), "route": role_route.model_dump(mode="json")}) != fingerprint):
-            return False
+            return None
         # The original call fingerprint binds the full route used for admission, including both ceilings.
         limit = role_route.max_tokens
         if (physical is not None and physical != limit) or not (
             tokens.input_tokens <= role_route.max_input_tokens and tokens.output_tokens > role_route.max_output_tokens
             and tokens.input_tokens + tokens.output_tokens <= limit
         ):
-            return False
+            return None
         if not call_id.startswith(REPLACEMENT_PREFIX):
-            return True
+            return evidence
         original = db.execute("""
             SELECT a.original_id,a.fingerprint FROM research_replacements a JOIN provider_calls c
               ON (c.scope,c.id,c.fingerprint,c.month)=(a.scope,a.original_id,a.fingerprint,a.month)
@@ -372,13 +492,14 @@ def accepted_measured_output(db, scope, call_id, *, requesting_scope):
                AND c.unit='tokens' AND c.usage IS NULL AND c.reply IS NULL AND c.refusal IS NULL
         """, (scope, call_id, month, limit)).fetchone()
         if not original:
-            return False
+            return None
         ident, original_fingerprint = original
-        return (call_id == REPLACEMENT_PREFIX + digest([scope, ident, original_fingerprint, month])
+        valid = (call_id == REPLACEMENT_PREFIX + digest([scope, ident, original_fingerprint, month])
                 and original_fingerprint == digest({"call": call.model_copy(update={"call_id": ident}).model_dump(mode="json"),
                                                     "route": role_route.model_dump(mode="json")}))
+        return evidence if valid else None
     except (ValueError, TypeError, KeyError):
-        return False
+        return None
 
 
 def checked(reply, refusal):

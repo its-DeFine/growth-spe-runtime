@@ -55,6 +55,14 @@ An operator can enroll an edition in a rule for completed subscription replies a
 docker compose exec -T cadence python -m spe_runtime.v2.edition_budget accept-measured-output --config /var/lib/spe/active.json --cycle "$cycle"
 ```
 
+An owner can also authorize bounded recovery for this and later editions on the same subscription installation. From the prepared Compose environment, use the active cycle to enroll the installation once.
+
+```sh
+docker compose exec -T cadence python -m spe_runtime.v2.edition_budget enroll-supervisor --config /var/lib/spe/active.json --cycle "$cycle"
+```
+
+When a model step hits a supported limit, open the stage workflow in Temporal and inspect the result of `spe.supervise-model-step.v1`. It records the reason for the decision. For a request stopped before dispatch, the supervisor can allow the exact input size within the original hard limits. For an eligible reply with measured usage, the step can use the saved reply. Approval allows one continuation of that step. An uncertain earlier call needs owner reconciliation. Edition and monthly caps and the signed stage reviews still apply.
+
 The Knowledge desks and Opportunity scouts can work independently. Synthesis waits for their results. Each owner review waits for a signed decision before the next stage can use the selected output. If a scout times out before returning a result, the history records the interruption and how many replies arrived.
 
 ## Install managed startup

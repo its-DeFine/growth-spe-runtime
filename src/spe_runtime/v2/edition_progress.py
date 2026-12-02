@@ -38,6 +38,48 @@ def milestone(key, summary):
     emit(milestone=key, summary=summary)
 
 
+def supervisor_summary(decision):
+    """Describe only the supervisor's persisted decision. Private prompts never enter the signal."""
+    role = decision.get("role")
+    if role not in AGENTS or decision.get("status") not in {"approved", "denied"}:
+        return
+    actor = "editor" if role == "synthesis_editor" else role.replace("_", " ")
+    kind = decision["kind"]
+    if kind == "soft_input":
+        amount = decision["input_bytes"]
+        message = f"The {actor} requested {amount:,} input bytes."
+        if decision["status"] == "approved":
+            message += (f" The supervisor approved up to {amount:,} bytes for this request. "
+                        f"The {decision['reserved_tokens']:,}-token limit still applies. "
+                        f"Only the {actor} was cleared to retry.")
+    elif kind == "measured_output":
+        total = decision["measured_input"] + decision["measured_output"]
+        message = f"The {actor}'s saved reply used {total:,} measured tokens."
+        if decision["status"] == "approved":
+            message += (f" The supervisor approved reusing it within the {decision['reserved_tokens']:,}-token limit. "
+                        "The workflow can use the saved reply without sending another model request.")
+    else:
+        return
+    if decision["status"] == "denied":
+        reasons = {
+            "authority_mismatch": "The request was outside the supervisor's authority.",
+            "evidence_mismatch": "The saved evidence did not match the request.",
+            "budget_ceiling": "The request would exceed the budget.",
+            "unresolved_usage": "Usage from an earlier call is still unknown.",
+            "call_already_dispatched": "The call had already been sent.",
+            "provider_busy": "Another call was still running.",
+        }
+        message += " The supervisor denied the request."
+        if why := reasons.get(decision["reason"]):
+            message += " " + why
+    return message
+
+
+def supervisor(_stage, _step, decision):
+    if writer is not None and (message := supervisor_summary(decision)):
+        milestone("supervisor/" + decision["proposal_id"], message)
+
+
 def number(n, noun, plural=None):
     return f"{n} {noun if n == 1 else plural or noun + 's'}"
 
@@ -166,7 +208,7 @@ def failure(exc):
     return "stage_error_needs_inspection"
 
 
-def counts(state, scope, active_row, *, include_agents=False):
+def counts(state, scope, active_row, *, include_agents=False, supervisor_scopes=()):
     if not scope:
         return None
     # Older callers provide one observed row ID. The cadence monitor supplies per-row role/desk details.
@@ -208,6 +250,23 @@ def counts(state, scope, active_row, *, include_agents=False):
             summary = {"received": received, "in_flight": len(active), "uncertain": len(pending) - len(active)}
             if include_agents:
                 summary["active_agents"] = [details for details in active.values() if details.get("agent_role")]
+            if supervisor_scopes and db.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('supervisor_requests','supervisor_decisions')"
+            ).fetchone() == (2,):
+                # Recover a missed child notice from this execution's visited scopes, even after it changes stage.
+                decisions = db.execute("""
+                    SELECT r.id,r.kind,d.status,d.reason,json_extract(r.evidence,'$.role'),
+                           json_extract(r.evidence,'$.input_bytes'),json_extract(r.evidence,'$.reserved_tokens'),
+                           json_extract(r.evidence,'$.measured_input'),json_extract(r.evidence,'$.measured_output')
+                      FROM supervisor_requests r JOIN supervisor_decisions d ON d.request=r.id
+                     WHERE r.scope IN (SELECT value FROM json_each(?)) ORDER BY d.rowid
+                """, (json.dumps(sorted(supervisor_scopes)),))
+                fields = ("proposal_id", "kind", "status", "reason", "role", "input_bytes", "reserved_tokens",
+                          "measured_input", "measured_output")
+                summary["supervisor_updates"] = [
+                    ("supervisor/" + row[0], message) for row in decisions
+                    if (message := supervisor_summary(dict(zip(fields, row, strict=True))))
+                ]
             # Ledgers created before one-time research replacements have no approval table.
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_replacements'").fetchone():
                 return summary

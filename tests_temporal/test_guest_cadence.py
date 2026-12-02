@@ -13,7 +13,7 @@ from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleInt
 from temporalio.testing import WorkflowEnvironment
 from test_goals_budget import configure_first_cycle, first_cycle_inputs
 from test_live_cycle import snapshot
-from test_providers import lost_discovery, measured_output_edition  # noqa: F401 - interrupted provider ledger fixture
+from test_providers import lost_discovery, measured_output_edition, standing_edition  # noqa: F401 - interrupted provider ledger fixture
 from test_qualified_worker import authority, private_knowledge_config  # noqa: F401
 
 from spe_runtime.public_sources import ENDPOINTS
@@ -30,6 +30,21 @@ async def timeline(client, tick):
             message, = await client.data_converter.decode(signal.input.payloads)
             messages.append(message)
     return messages
+
+
+async def scheduled_progress(client, queue, workflow_id):
+    anchor = datetime.now(UTC) - timedelta(seconds=1)
+    schedule = await client.create_schedule(workflow_id + "-schedule", Schedule(
+        action=ScheduleActionStartWorkflow(clock.EditionClock.run, anchor.isoformat(), id=workflow_id, task_queue=queue),
+        spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(days=3))])))
+    await schedule.trigger()
+    async with asyncio.timeout(15):
+        while not (actions := (await schedule.describe()).info.recent_actions):
+            await asyncio.sleep(.05)
+        action = actions[-1].action
+        handle = client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
+        outcome = await handle.result()
+    return outcome["progress"]["calls"], await timeline(client, handle)
 
 
 def reserve_next(driver, previous_window):
@@ -533,26 +548,10 @@ def test_native_signal_explains_accepted_measured_replacement(measured_output_ed
                                                          ip="127.0.0.1") as env:
             queue = "accepted-replacement-fixture"
             async with Worker(env.client, task_queue=queue, workflows=[clock.EditionClock], activities=[read_stored_progress]):
-                anchor = datetime.now(UTC) - timedelta(seconds=1)
-
-                async def tick(workflow_id):
-                    schedule = await env.client.create_schedule(workflow_id + "-schedule", Schedule(
-                        action=ScheduleActionStartWorkflow(clock.EditionClock.run, anchor.isoformat(), id=workflow_id,
-                                                           task_queue=queue),
-                        spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(days=3))])))
-                    await schedule.trigger()
-                    async with asyncio.timeout(10):
-                        while not (actions := (await schedule.describe()).info.recent_actions):
-                            await asyncio.sleep(.05)
-                        action = actions[-1].action
-                        handle = env.client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
-                        outcome = await handle.result()
-                    return outcome["progress"]["calls"], await timeline(env.client, handle)
-
-                prior, prior_messages = await tick("before-enrollment")
+                prior, prior_messages = await scheduled_progress(env.client, queue, "before-enrollment")
                 assert prior == before and prior_messages == []
                 accept_measured_output(saved.config_path, saved.cycle)
-                after, messages = await tick("after-enrollment")
+                after, messages = await scheduled_progress(env.client, queue, "after-enrollment")
                 assert messages == [
                     "This edition accepted the desk analyst replacement reply. "
                     "The first check refused it for exceeding the output limit. "
@@ -563,6 +562,89 @@ def test_native_signal_explains_accepted_measured_replacement(measured_output_ed
                                        "agent_role": "desk_analyst", "recorded_refusal": physical[2]}
                 assert after["received"] == before["received"] and after["uncertain"] == before["uncertain"]
                 assert physical_calls() == recorded
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(not shutil.which("temporal"), reason="requires the installed Temporal CLI")
+@pytest.mark.parametrize("kind,allow", [("soft_input", True), ("soft_input", False), ("measured_output", True)],
+                         ids=["approved", "denied", "reuse"])
+def test_native_editor_supervisor_signal_survives_reporter_replacement(standing_edition, monkeypatch, kind, allow):  # noqa: F811
+    import socket
+
+    from temporalio import activity
+    from temporalio.worker import Worker
+
+    from spe_runtime.v2 import edition_progress
+    from spe_runtime.v2.model_port import AdapterNotConfigured, CostGateClosed
+    from spe_runtime.v2.provider_ledger import capture_supervision
+
+    f = standing_edition
+    prompt = f.prompt
+    if kind == "measured_output":
+        f.adapter.counts = (95, 30)
+        prompt = {"question": "A fictional editor check."}
+    with capture_supervision(**f.binding) as notices, pytest.raises(CostGateClosed):
+        f.editor.call("synthesis_editor", prompt, call_id=f.call_id)
+    proposal, = notices
+    driver = clock.EditionDriver(f.config_path)
+    decision = None
+    recovered = []
+
+    @activity.defn(name=clock.ADVANCE)
+    async def report(slot: str, window: str) -> dict:
+        receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
+        with receiver, sender, monkeypatch.context() as patch:
+            receiver.setblocking(False)
+            patch.setattr(edition_progress, "writer", sender.fileno())
+            edition_progress.emit(stage="opportunity", operation="stage_workflow", scope=f.binding["scope"])
+            if decision and activity.info().attempt > 1:
+                # A repeated delivery has the same durable identity as the missed notice.
+                edition_progress.supervisor("opportunity", "synthesis_editor", decision)
+            child = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+            await child.wait()
+            result = await driver.monitor(child, receiver, f.binding["cycle"], slot)
+            if decision and activity.info().attempt == 1:
+                recovered.append(result["progress"].get("summary"))
+                if recovered[-1]:
+                    raise RuntimeError("Replace this disposable reporter after its first ledger read.")
+            return result
+
+    async def run():
+        nonlocal decision
+        async with await WorkflowEnvironment.start_local(dev_server_existing_path=shutil.which("temporal"),
+                                                         ip="127.0.0.1") as env:
+            queue = "editor-supervisor-fixture"
+            async with Worker(env.client, task_queue=queue, workflows=[clock.EditionClock], activities=[report]):
+                _, before = await scheduled_progress(env.client, queue, "pending-editor")
+                assert before == []
+                if not allow:
+                    def lost(*_):
+                        raise AdapterNotConfigured("Lost fixture reply")
+                    monkeypatch.setattr(f.adapter, "invoke_route", lost)
+                    with pytest.raises(AdapterNotConfigured):
+                        f.editor.call("buyer_scout", {"question": "A fictional scout check."}, call_id="unresolved")
+                decision = f.decide(proposal)
+                assert decision["status"] == ("approved" if allow else "denied")
+                if kind == "soft_input":
+                    size = decision["input_bytes"]
+                    expected = f"The editor requested {size:,} input bytes."
+                if kind == "measured_output":
+                    expected = ("The editor's saved reply used 125 measured tokens. "
+                                f"The supervisor approved reusing it within the {decision['reserved_tokens']:,}-token limit. "
+                                "The workflow can use the saved reply without sending another model request.")
+                elif allow:
+                    expected += (f" The supervisor approved up to {size:,} bytes for this request. "
+                                 f"The {decision['reserved_tokens']:,}-token limit still applies. "
+                                 "Only the editor was cleared to retry.")
+                else:
+                    assert decision["reason"] == "unresolved_usage"
+                    expected += " The supervisor denied the request. Usage from an earlier call is still unknown."
+                sends = list(f.adapter.sent)
+                _, messages = await scheduled_progress(env.client, queue, "decided-editor")
+                assert messages == [expected]
+                assert recovered == [expected]
+                assert f.adapter.sent == sends
 
     asyncio.run(run())
 

@@ -10,7 +10,7 @@ import os
 import sqlite3
 import stat
 import sys
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -27,6 +27,7 @@ from temporalio.exceptions import ApplicationError
 
 from ..contracts import digest
 from .contracts import ID, Batch, Bundle, Closed, Context, Gap, Hash, Pin
+from .execution import ActivityContext
 from .interfaces import CaseForSuccess, PlanSettings
 from .item_review import REVIEW_PIN, ItemReview, opportunity_item, review_items, selection
 from .knowledge import build_knowledge_graph
@@ -37,7 +38,7 @@ from .knowledge_spe import operator_data
 from .live_prompts import LivePrompts
 from .native_state import decode
 from .native_worker import ActivityJournal, ActivityWorker, make_worker, start_workload
-from .native_workflow import Response, SPEWorkflow
+from .native_workflow import SUPERVISED_RESUME, Response, SPEWorkflow
 from .observation import MemoryOutbox, ObserverV2
 from .operator_intake import Fact, OperatorRegistry
 from .opportunity import build_opportunity
@@ -581,8 +582,43 @@ class Runtime:
                               f"{span.trace_id:032x}" if self.config.trace.enabled and span.is_valid else None)
         return report
 
+    def capture_model(self, request, runtime):
+        from .provider_ledger import capture_supervision
+
+        admission = self.admissions[request.binding]
+        if not admission.cycle_id:
+            return nullcontext([])
+        info = activity.info()
+        original = info.activity_id.removesuffix(SUPERVISED_RESUME)
+        proposal = None
+        if original != info.activity_id:
+            proposal = self.journal.supervisor_proposal(info, original)
+            if not proposal:
+                raise ApplicationError("The resumed model step has no original receipt", non_retryable=True)
+        return capture_supervision(
+            scope=runtime.workflow_id, admission=request.binding, run_id=runtime.workflow_run_id,
+            activity_id=original, stage=request.kind, step=request.step, cycle=admission.cycle_id,
+            policy=edition_policy(self.config), resume_proposal=proposal,
+        )
+
+    def decide_model(self, request, scope, run_id):
+        from . import edition_progress
+        from .edition_budget import decide_supervision
+
+        admission = self.admissions.get(request.binding)
+        if admission is None or not admission.cycle_id:
+            raise ApplicationError("A supervisor requires a qualified edition", non_retryable=True)
+        self.bound_admission(request, ActivityContext(admission.context, scope, run_id, request.original_activity_id))
+        decision = decide_supervision(
+            self, request.proposal_id, scope=scope, admission=request.binding, run_id=run_id,
+            activity_id=request.original_activity_id, stage=request.kind, step=request.step,
+        )
+        edition_progress.supervisor(request.kind, request.step, decision)
+        return decision
+
     def handler(self):
-        return ActivityWorker(self.journal, {}, resolve=self.resolve, report=self.report, tracer=self.tracer)
+        return ActivityWorker(self.journal, {}, resolve=self.resolve, report=self.report, tracer=self.tracer,
+                              capture_model=self.capture_model, decide_model=self.decide_model)
 
     async def start(self, client, pin):
         admission = self.admissions[pin]

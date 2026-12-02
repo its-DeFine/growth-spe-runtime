@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 
+from ..contracts import canonical
 from .contracts import Pin
 from .interfaces import ChallengeRecord, LeverComparison, PlanDraft, ReviewerResult
 from .item_review import REVIEW_PIN, ItemReview
@@ -42,6 +43,42 @@ def source_duplicate_report(content, admission):
     if sha256(raw).hexdigest() != pin.sha256:
         raise ValueError("Public source duplicate check differs from its admitted digest")
     return json.loads(raw)
+
+
+def fit_opportunity_review(payload, hard_bound):
+    """Represent exact repeated values by local JSON Pointers only when the full review is too large."""
+    original_size = len(prompt_for(payload).encode())
+    if original_size <= hard_bound:
+        return payload
+    draft = payload.get("draft", {})
+    candidates = {c["idea"]["id"]: (n, c) for n, c in enumerate(draft.get("candidates", ()))}
+    references = {}
+    packed = dict(draft)
+    for section, field in (("candidate_decisions", "candidate"), ("gaps", "design")):
+        if section not in draft:
+            continue
+        rows = list(draft[section])
+        for n, row in enumerate(rows):
+            value = row.get(field)
+            pin = (value or {}).get("idea") if field == "candidate" else row.get("candidate")
+            if not pin or pin["id"] not in candidates:
+                continue
+            index, candidate = candidates[pin["id"]]
+            expected = candidate if field == "candidate" else candidate.get("design")
+            if value is None or canonical(value) != canonical(expected) or pin != candidate["idea"]:
+                continue
+            target = f"/candidates/{index}" + ("/design" if field == "design" else "")
+            references[f"/{section}/{n}/{field}"] = target
+            rows[n] = {key: item for key, item in row.items() if key != field}
+        packed[section] = rows
+    if not references:
+        return payload
+    compact = {**payload, "draft": packed, "draft_references": references, "draft_reference_instruction": (
+        "Each draft_references entry uses JSON Pointers relative to draft. The omitted field at the left"
+        " is an exact copy of the value at the right. Read both as that same value when reviewing the"
+        " original artifact. All decisions, evidence and proposed terms retain their original meaning."
+    )}
+    return compact if len(prompt_for(compact).encode()) < original_size else payload
 
 
 @dataclass
@@ -499,6 +536,9 @@ class LivePrompts:
                 route = self.port.ledger.adapter.routing.route(role, kwargs.get("slot", "primary"))
                 budget = min(budget, route.max_input_bytes, route.max_input_tokens)
             self.add_public_sources(payload, request.get("desk", role), budget)
+        if self.admission.kind == "opportunity" and role == "reviewer" and isinstance(self.port, StagePort):
+            route = self.port.ledger.adapter.routing.route(role, kwargs.get("slot", "primary"))
+            payload = fit_opportunity_review(payload, route.max_input_tokens)
         reply = self.port.call(role, payload, **kwargs)
         if (self.admission.kind == "knowledge" and role == "desk_analyst" and request["desk"] != "spe"
                 and self.admission.discovery_evidence is not None and isinstance(reply, MeteredReply)):

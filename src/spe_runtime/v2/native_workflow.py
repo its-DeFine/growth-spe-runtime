@@ -22,6 +22,27 @@ with workflow.unsafe.imports_passed_through():
 
 ACTIVITY_TIMELINE_PATCH = "spe-activity-timeline-labels"
 MODEL_DEADLINE_PATCH = "spe-qualified-model-activity-deadlines-v1"
+SUPERVISE_MODEL = "spe.supervise-model-step.v1"
+SUPERVISOR_RECEIPT = "_spe_model_supervisor_receipt"
+SUPERVISED_RESUME = "/supervised-resume"
+
+
+def supervised_model_step(kind, step):
+    return (
+        (kind == "knowledge" and (step in ("reviewer", "reviewer_again") or step.startswith("desk/")))
+        or (kind == "opportunity" and step in (*SCOUT_ROLES, SHORTLIST_NODE, "challenger", "triage", "reviewer"))
+        or (kind == "plan" and step in ("plan_writer", "reviewer"))
+    )
+
+
+@dataclass(frozen=True)
+class SupervisorInput:
+    binding: str
+    kind: str
+    step: str
+    original_activity_id: str
+    proposal_id: str
+
 
 @dataclass(frozen=True)
 class RunInput:
@@ -133,8 +154,9 @@ class WorkloadRun:
     def values(self) -> dict:
         return self.state.values
 
-    def activity(self, name: str, *, values: dict | None = None, response: Any = None, desk=False):
-        self.ordinal += 1
+    def activity(self, name: str, *, values: dict | None = None, response: Any = None, desk=False, resume_id=None):
+        if resume_id is None:
+            self.ordinal += 1
         timeout = 150 if self.reports_enabled else 30
         if desk:
             timeout = self.request.desk_timeout_seconds
@@ -165,15 +187,36 @@ class WorkloadRun:
         return workflow.start_activity(
             activity_type, request, summary=summary,
             result_type=dict,
-            activity_id=(name.replace("/", ":") if desk
+            activity_id=resume_id or (name.replace("/", ":") if desk
                          else f"{self.request.kind}/{name}/{self.ordinal}"),
             start_to_close_timeout=timedelta(seconds=timeout),
             schedule_to_close_timeout=timedelta(seconds=total),
             retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=250), maximum_attempts=3),
         )
 
+    async def model_result(self, name, handle, **step_args):
+        result = await handle
+        receipt = result.pop(SUPERVISOR_RECEIPT, None)
+        if not receipt or not self.reports_enabled or not supervised_model_step(self.request.kind, name):
+            return result
+        original, proposal = receipt
+        decision = await workflow.execute_activity(
+            SUPERVISE_MODEL,
+            SupervisorInput(self.request.binding, self.request.kind, name, original, proposal),
+            activity_id=original + "/supervisor", result_type=dict,
+            summary="Check the blocked model step against its approved reservation",
+            start_to_close_timeout=(DESK_TIMEOUT + timedelta(seconds=30)) * len(DESKS),
+            schedule_to_close_timeout=(DESK_TIMEOUT + timedelta(seconds=30)) * len(DESKS) + timedelta(seconds=150),
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
+        if decision.get("status") == "approved" and decision.get("proposal_id") == proposal:
+            result = await self.activity(name, **step_args, resume_id=original + SUPERVISED_RESUME)
+            result.pop(SUPERVISOR_RECEIPT, None)
+        return result
+
     async def step(self, name: str, *, response: Any = None) -> None:
-        self.state.apply(decode(await self.activity(name, response=response)))
+        handle = self.activity(name, response=response)
+        self.state.apply(decode(await self.model_result(name, handle, response=response)))
 
     async def sequence(self, *names: str) -> None:
         for name in names:
@@ -218,7 +261,7 @@ class WorkloadRun:
 
         async def finish(desk, handle):
             try:
-                return decode(await handle)
+                return decode(await self.model_result(f"desk/{desk}", handle, desk=True))
             except ActivityError as error:
                 route = FailureRoute.DESK_TIMEOUT if isinstance(error.cause, TimeoutError) else FailureRoute.MODEL_UNCERTAIN
                 return _failed_desk(self.values, desk, route)
@@ -264,7 +307,9 @@ class WorkloadRun:
 
     async def shortlist(self) -> None:
         payload = {name: self.values[name] for name in ("bundle", "world_digest")}
-        updates = await asyncio.gather(*(self.activity(role, values=payload) for role in SCOUT_ROLES))
+        handles = [self.activity(role, values=payload) for role in SCOUT_ROLES]
+        updates = await asyncio.gather(*(self.model_result(role, handle, values=payload)
+                                         for role, handle in zip(SCOUT_ROLES, handles, strict=True)))
         for update in updates:
             self.state.apply(decode(update))
         await self.step(SHORTLIST_NODE)

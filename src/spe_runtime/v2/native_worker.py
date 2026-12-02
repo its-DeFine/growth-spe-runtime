@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import fcntl
 import inspect
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 
-import fcntl
 from opentelemetry.trace import Tracer, get_tracer
 from temporalio import activity
 from temporalio.client import Client
@@ -23,7 +23,18 @@ from temporalio.worker import Worker
 from .contracts import Context
 from .execution import ActivityContext, Workload
 from .native_state import decode, encode, wire_json
-from .native_workflow import ReportInput, RunInput, SPEWorkflow, StepInput, activity_presentation
+from .native_workflow import (
+    SUPERVISE_MODEL,
+    SUPERVISED_RESUME,
+    SUPERVISOR_RECEIPT,
+    ReportInput,
+    RunInput,
+    SPEWorkflow,
+    StepInput,
+    SupervisorInput,
+    activity_presentation,
+    supervised_model_step,
+)
 from .review_authority import ConsumptionRecord
 
 
@@ -84,6 +95,15 @@ class ActivityJournal:
                 self.current.reset(token)
             return encoded, committed
 
+    def supervisor_proposal(self, info, original):
+        key = sha256(wire_json((info.namespace, info.workflow_id, info.workflow_run_id, original)).encode()).hexdigest()
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT result FROM steps WHERE id=?", (key,)).fetchone()
+        receipt = json.loads(row[0]).get(SUPERVISOR_RECEIPT) if row else None
+        if not isinstance(receipt, list) or len(receipt) != 2 or receipt[0] != original:
+            return None
+        return receipt[1]
+
     def receipt_ledger(self, scope: str):
         return JournalReceipts(self, scope)
 
@@ -131,6 +151,7 @@ class ActivityWorker:
         span_attributes: Callable[[StepInput], dict] | None = None,
         after: Callable[[StepInput, str, str], Awaitable[None]] | None = None,
         report: Callable[[ReportInput, ActivityContext], None] | None = None,
+        capture_model=None, decide_model=None,
     ) -> None:
         self.journal = journal
         self.bindings = bindings
@@ -140,6 +161,8 @@ class ActivityWorker:
         self.effect = effect
         self.after = after
         self.report = report
+        self.capture_model = capture_model
+        self.decide_model = decide_model
         self.span_attributes = span_attributes
         for workload in bindings.values():
             for verifier in workload.verifiers:
@@ -157,7 +180,14 @@ class ActivityWorker:
             raise ApplicationError("Unknown SPE activity binding", non_retryable=True)
         node = workload.steps[request.step]
         values = decode(request.state)
-        return node(values, runtime) if len(inspect.signature(node).parameters) > 1 else node(values)
+        eligible = self.capture_model is not None and supervised_model_step(request.kind, request.step)
+        with self.capture_model(request, runtime) if eligible else nullcontext([]) as proposals:
+            result = node(values, runtime) if len(inspect.signature(node).parameters) > 1 else node(values)
+        if SUPERVISOR_RECEIPT in result:
+            raise ApplicationError("Reserved supervisor receipt field", non_retryable=True)
+        if len(proposals) == 1 and not activity.info().activity_id.endswith(SUPERVISED_RESUME):
+            result = {**result, SUPERVISOR_RECEIPT: [activity.info().activity_id, proposals[0]]}
+        return result
 
     @activity.defn(name="spe.step")
     async def step(self, request: StepInput) -> dict:
@@ -185,6 +215,20 @@ class ActivityWorker:
             if committed is not None and self.after is not None:
                 await self.after(request, *committed)
             return result
+
+    @activity.defn(name=SUPERVISE_MODEL)
+    async def supervise_model(self, request: SupervisorInput) -> dict:
+        info = activity.info()
+        original = request.original_activity_id
+        if (self.decide_model is None or not supervised_model_step(request.kind, request.step)
+                or info.activity_id != original + "/supervisor" or original.endswith(SUPERVISED_RESUME)):
+            raise ApplicationError("Unbound model supervision request", non_retryable=True)
+        def decide():
+            if self.journal.supervisor_proposal(info, original) != request.proposal_id:
+                raise ApplicationError("The original step has no matching proposal receipt", non_retryable=True)
+            return self.decide_model(request, info.workflow_id, info.workflow_run_id)
+
+        return await asyncio.to_thread(decide)
 
     @activity.defn(name="spe.publish_report")
     async def publish_report(self, request: ReportInput) -> None:
@@ -225,6 +269,8 @@ def make_worker(client: Client, task_queue: str, handler: ActivityWorker, *, wor
     activities = [handler.step, handler.named_step]
     if handler.report is not None:
         activities.append(handler.publish_report)
+    if handler.decide_model is not None:
+        activities.append(handler.supervise_model)
     return Worker(
         client, task_queue=task_queue, workflows=workflows or [SPEWorkflow], activities=activities,
     )

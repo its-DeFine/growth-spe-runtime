@@ -65,7 +65,7 @@ def new_provider_lease(ledger):
             path.unlink(missing_ok=True)
 
 
-def ready_reservations(ledger, db, scope, call_id, lane, month):
+def ready_reservations(ledger, db, scope, call_id, lane, month, *, accounting_only=False):
     held = {}
     for owner, ident, when, tokens, lease, other in db.execute("""
             SELECT c.scope,c.id,c.month,r.tokens,r.lease,r.lane FROM provider_calls c
@@ -76,7 +76,7 @@ def ready_reservations(ledger, db, scope, call_id, lane, month):
                 continue
             siblings = (lane and scope == owner and month == when and call_id != ident
                         and lane != other and lane.partition(":")[0] == other.partition(":")[0])
-            if not siblings:
+            if not siblings and not accounting_only:
                 raise WaitForProvider(lease)
             held[owner, ident] = (tokens, lease)
     return held

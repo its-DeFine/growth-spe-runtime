@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,15 +12,24 @@ from pathlib import Path
 from ..contracts import canonical, digest
 from .live_cycle import runner_lease
 from .live_inputs import knowledge_context
+from .model_port import CostGateClosed
+from .provider_concurrency import (
+    WaitForProvider,
+    check_dispatch_deadline,
+    ready_reservations,
+    wait_for_provider,
+)
+from .provider_ledger import measured_output_evidence, supervisor_terms
 from .qualified_worker import (
     edition_policy,
-    effective_configuration,
     edition_workflows,
+    effective_configuration,
     load_admission,
     model_configuration,
     workflow_identity,
 )
 from .runtime_config import RuntimeConfig, parse_private_document
+from .skeleton import DESK_TIMEOUT, DESKS
 
 
 def read_config(path):
@@ -120,7 +130,40 @@ def transition(previous_path, config_path, cycle):
 
 
 def accept_measured_output(config_path, cycle):
-    """Record one edition's subscription rule against its current qualified admissions and routing."""
+    return enroll_subscription_rule(config_path, cycle, standing=False)
+
+
+def enroll_supervisor(config_path, cycle):
+    return enroll_subscription_rule(config_path, cycle, standing=True)
+
+
+def qualified_edition(config, state, cycle, journal):
+    policy = edition_policy(config)
+    current, workflows = edition(config, state, cycle)
+    if (not table(journal, "qualified_edition_budgets") or journal.execute(
+        "SELECT policy FROM qualified_edition_budgets WHERE edition=?", (workflows["knowledge"],)
+    ).fetchone() != (policy,)):
+        raise ValueError("The edition must already have this qualified model, authority and budget policy.")
+    stages = current.get("stages", {})
+    if "knowledge" not in stages or set(stages.values()) != set(config.admissions) or set(stages) - workflows.keys():
+        raise ValueError("Supply the current active configuration containing the exact admitted stages.")
+    for kind, scope in workflows.items():
+        pin = stages.get(kind)
+        saved = effective_configuration(journal, scope)
+        if pin is None and saved is None:
+            continue
+        if not pin or saved != (digest([pin, model_configuration(config)]),):
+            raise ValueError("A current qualified stage has different inputs or options.")
+        manifest = load_admission(state, pin)
+        if (manifest.kind != kind or manifest.cycle_id != cycle
+                or workflow_identity(config.server.namespace, kind, manifest.context) != scope):
+            raise ValueError("The admitted stage does not belong to this edition.")
+
+    return current, workflows, stages
+
+
+def enroll_subscription_rule(config_path, cycle, *, standing):
+    """A local operator enrolls a fixed subscription policy from a qualified active configuration."""
     config = read_config(config_path)
     state = config_path.resolve().parent / config.state_dir
     shared = config.models.providers.get(config.models.shared_provider)
@@ -132,27 +175,24 @@ def accept_measured_output(config_path, cycle):
             existing_database(state / "activity-journal.db", "ro") as journal, \
             existing_database(state / "provider-ledger.db", "rw") as ledger, ledger:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        current, workflows = edition(config, state, cycle)
         journal.execute("BEGIN")
         ledger.execute("BEGIN IMMEDIATE")
-        if (not table(journal, "qualified_edition_budgets") or journal.execute(
-            "SELECT policy FROM qualified_edition_budgets WHERE edition=?", (workflows["knowledge"],)
-        ).fetchone() != (policy,)):
-            raise ValueError("The edition must already have this qualified model, authority and budget policy.")
-        stages = current.get("stages", {})
-        if "knowledge" not in stages or set(stages.values()) != set(config.admissions) or set(stages) - workflows.keys():
-            raise ValueError("Supply the current active configuration containing the exact admitted stages.")
-        for kind, scope in workflows.items():
-            pin = stages.get(kind)
-            saved = effective_configuration(journal, scope)
-            if pin is None and saved is None:
-                continue
-            if not pin or saved != (digest([pin, model_configuration(config)]),):
-                raise ValueError("A current qualified stage has different inputs or options.")
-            manifest = load_admission(state, pin)
-            if (manifest.kind != kind or manifest.cycle_id != cycle
-                    or workflow_identity(config.server.namespace, kind, manifest.context) != scope):
-                raise ValueError("The admitted stage does not belong to this edition.")
+        _current, workflows, stages = qualified_edition(config, state, cycle, journal)
+        if standing:
+            ledger.execute("""CREATE TABLE IF NOT EXISTS standing_supervisor(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), policy TEXT NOT NULL, terms TEXT NOT NULL,
+                source_cycle TEXT NOT NULL, admissions TEXT NOT NULL, enrolled_at TEXT NOT NULL)""")
+            ledger.execute("""CREATE TABLE IF NOT EXISTS supervisor_requests(
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL, call_id TEXT NOT NULL, kind TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, binding TEXT NOT NULL, evidence TEXT NOT NULL,
+                UNIQUE(scope,call_id,kind))""")
+            ledger.execute("""CREATE TABLE IF NOT EXISTS supervisor_decisions(
+                request TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT NOT NULL, decided_at TEXT NOT NULL)""")
+            ledger.execute("INSERT OR IGNORE INTO standing_supervisor VALUES(1,?,?,?,?,?)",
+                           (policy, terms, cycle, canonical(stages), datetime.now(UTC).isoformat()))
+            if supervisor_terms(ledger) != (policy, terms):
+                raise ValueError("A different standing supervisor policy is already enrolled.")
+            return {"cycle": cycle, "qualified_stages": len(stages), "standing_supervisor": True, "provider_calls": 0}
 
         ledger.execute("""CREATE TABLE IF NOT EXISTS edition_output_rules(
             scope TEXT PRIMARY KEY, cycle TEXT NOT NULL, policy TEXT NOT NULL, terms TEXT NOT NULL,
@@ -166,6 +206,89 @@ def accept_measured_output(config_path, cycle):
             if row[:3] != (cycle, policy, terms) or (row[3] is not None and row[3] != stages.get(kind)):
                 raise ValueError("An incompatible measured-output decision already exists for this scope.")
     return {"cycle": cycle, "qualified_stages": len(stages), "enrolled_scopes": len(workflows), "provider_calls": 0}
+
+
+def decide_supervision(runtime, proposal_id, *, scope, admission, run_id, activity_id, stage, step):
+    """Dedicated supervisor activity only. Recheck the original ledger evidence and allowance under its lock."""
+    deadline = time.monotonic() + len(DESKS) * (DESK_TIMEOUT.total_seconds() + 30)
+    while True:
+        try:
+            return _decide(runtime, proposal_id, scope, admission, run_id, activity_id, stage, step, deadline)
+        except WaitForProvider as pending:
+            wait_for_provider(runtime.ledger.path, pending.args[0], deadline)
+
+
+def _decide(runtime, proposal_id, scope, admission, run_id, activity_id, stage, step, deadline):
+    ledger, state, config = runtime.ledger, runtime.state, runtime.config
+    with ledger.path.with_suffix(".lock").open("ab") as lock, closing(ledger.connect()) as db, \
+            existing_database(state / "activity-journal.db", "ro") as journal:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        journal.execute("BEGIN")
+        enrolled = supervisor_terms(db)
+        if enrolled is None:
+            raise ValueError("No standing subscription supervisor is enrolled.")
+        row = db.execute("SELECT scope,call_id,kind,fingerprint,binding,evidence FROM supervisor_requests WHERE id=?",
+                         (proposal_id,)).fetchone()
+        if row is None or digest(row) != proposal_id:
+            raise ValueError("The supervisor proposal does not match its original record.")
+        owner, ident, kind, fingerprint, binding_json, evidence_json = row
+        binding, evidence = json.loads(binding_json), json.loads(evidence_json)
+        capture = {
+            "scope": scope, "admission": admission, "run_id": run_id,
+            "activity_id": activity_id, "stage": stage, "step": step,
+        }
+        if owner != scope or any(binding[k] != value for k, value in capture.items()):
+            raise ValueError("The proposal belongs to a different qualified activity.")
+
+        def result(status, reason):
+            return dict(proposal_id=proposal_id, kind=kind, status=status, reason=reason,
+                        **{key: value for key, value in evidence.items() if key != "receipt"})
+
+        previous = db.execute("SELECT status,reason FROM supervisor_decisions WHERE request=?", (proposal_id,)).fetchone()
+        if previous:
+            return result(*previous)
+
+        reason = None
+        try:
+            _, scopes, current_stages = qualified_edition(config, state, binding["cycle"], journal)
+            if (enrolled[0] != binding["policy"] or enrolled[0] != edition_policy(config)
+                    or scopes.get(stage) != scope or current_stages.get(stage) != admission):
+                reason = "authority_mismatch"
+        except (ValueError, KeyError):
+            reason = "authority_mismatch"
+
+        if reason is None:
+            route = config.models.route(evidence["role"], "primary")
+            limit = route.max_tokens
+            expected = (route.max_input_bytes, route.max_input_tokens, route.max_output_tokens, limit)
+            if expected != tuple(evidence[k] for k in ("soft_bytes", "hard_input_tokens", "output_limit", "reserved_tokens")):
+                reason = "evidence_mismatch"
+            elif kind == "soft_input":
+                if db.execute("SELECT 1 FROM provider_calls WHERE scope=? AND id=?", (scope, ident)).fetchone():
+                    reason = "call_already_dispatched"
+                elif not route.max_input_bytes < evidence["input_bytes"] <= route.max_input_tokens:
+                    reason = "evidence_mismatch"
+            elif kind != "measured_output" or measured_output_evidence(db, scope, ident, enrolled[1]) != (
+                    fingerprint, evidence["receipt"]):
+                reason = "evidence_mismatch"
+
+        if reason is None:
+            owned = ledger.for_edition(tuple(scopes.values()))
+            month = ledger.clock().astimezone(UTC).strftime("%Y-%m")
+            try:
+                pending = ready_reservations(ledger.path, db, scope, ident, None, month, accounting_only=True)
+                owned.admit_with_active(db, scope, ident, month, "tokens", None,
+                                        limit if kind == "soft_input" else 0, pending,
+                                        accept_measured=kind == "measured_output")
+            except CostGateClosed as error:
+                reason = "budget_ceiling" if error.codes == ["projected_usage_above_ceiling"] else "unresolved_usage"
+
+        status = "denied" if reason else "approved"
+        reason = reason or ("within_original_input_bound" if kind == "soft_input" else "within_original_reservation")
+        check_dispatch_deadline(deadline)
+        db.execute("INSERT INTO supervisor_decisions VALUES(?,?,?,?)",
+                   (proposal_id, status, reason, datetime.now(UTC).isoformat()))
+        return result(status, reason)
 
 
 def token_status(config_path, cycle, *, now=None):
@@ -222,7 +345,7 @@ def token_status(config_path, cycle, *, now=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("status", "transition", "accept-measured-output"):
+    for operation in ("status", "transition", "accept-measured-output", "enroll-supervisor"):
         sub = commands.add_parser(operation)
         sub.add_argument("--config", type=Path, required=True)
         sub.add_argument("--cycle", required=True)
@@ -231,6 +354,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.operation == "transition":
         result = transition(args.previous_config, args.config, args.cycle)
+    elif args.operation == "enroll-supervisor":
+        result = enroll_supervisor(args.config, args.cycle)
     elif args.operation == "accept-measured-output":
         result = accept_measured_output(args.config, args.cycle)
     else:
