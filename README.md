@@ -1,12 +1,49 @@
 # SPE ecosystem runtime
 
-The Growth SPE uses evidence to decide which ideas for growing Livepeer demand deserve a test. This Python runtime prepares that decision for human review. For example, two repeat captioning jobs might suggest buyer demand. If credits paid for both jobs, the reason to expand changes. You can see that decision change in the [offline demo](docs/OVERVIEW.md#run-the-offline-demo).
+The Growth SPE uses evidence to decide which ideas for growing Livepeer demand deserve a test. This Python runtime collects sources, asks agents to propose and challenge ideas, and waits for a person to choose what goes into the plan.
 
 The first completed run proposed tests for [Lao subtitles and microscope focus checks](docs/WORKLOAD-EXAMPLES.md). Each example identifies who might pay, what they would buy and what evidence would justify proceeding.
 
+**Try it.** The [offline captioning demo](docs/OVERVIEW.md#run-the-offline-demo) shows how a decision changes when promotional credits paid for the repeat jobs. To follow the agents in Temporal and make the decisions yourself, use the [live walkthrough](DEMO.md).
+
 ## From evidence to a plan
 
-One cycle has three human decisions. The owner chooses which claims to accept, which opportunities to pursue, and which plan recommendations and research tests to keep.
+Each row of desks or scouts works in parallel. Temporal waits at each owner decision. A rejected stage ends the cycle, and an empty shortlist can end it at Opportunity.
+
+```mermaid
+flowchart TD
+    accTitle: How the Growth SPE agents prepare a plan
+    accDescr: Four desks research evidence in parallel. The owner selects facts and leads for three parallel opportunity scouts. The owner selects ideas for planning and reviews the final private plan.
+    subgraph knowledge[" "]
+        input["1. Knowledge · Gather public sources and shared owner context"]
+        l["Livepeer"]
+        t["Technology"]
+        m["Markets"]
+        s["SPE resources"]
+        l & t & m & s --> evidence["Combine desk findings · reviewer checks evidence"]
+        evidence --> k{{"Owner selects facts and research leads"}}
+    end
+    input --> l & t & m & s
+    subgraph opportunity[" "]
+        opp["2. Opportunity · Assess selected facts and leads"]
+        buyer["Buyer scout"]
+        capability["Capability scout"]
+        market["Market transfer scout"]
+        buyer & capability & market --> editor["Editor shortlists ideas"]
+        editor --> check["Challenger tests assumptions · reviewer checks the draft"]
+        check --> o{{"Owner selects ideas to pursue"}}
+    end
+    k --> opp
+    opp --> buyer & capability & market
+    subgraph plan[" "]
+        writer["3. Plan · Writer drafts actions or research tests"] --> review["Reviewer checks the draft"]
+        review --> p{{"Owner selects final plan items"}}
+    end
+    o --> writer
+    p --> output["Private plan"]
+    classDef owner fill:#e1f4e9,stroke:#28704c,color:#103a26,stroke-width:2px
+    class k,o,p owner
+```
 
 1. **Collect the sources.** The collector saves records with their source links and retrieval times. A forum post proposing a pilot documents that someone suggested it. A claim that the pilot ran needs a source showing what happened.
 
@@ -19,7 +56,7 @@ One cycle has three human decisions. The owner chooses which claims to accept, w
 
    The runtime brings their findings into one dated draft. A reviewer checks the support for its claims and flags gaps. The owner can see what changed and where the information came from.
 
-3. **Choose which claims count as evidence.** The owner reviews each proposed change and can keep all, some or none. They can add feedback to any claim. The review form asks for a reason for each claim they leave out. One signature records the exact selection. Only accepted changes enter the fact book used in the next stage.
+3. **Choose which claims count as evidence.** The owner can accept, decline or leave a claim pending and add optional feedback. One signature records the selection. Accepted facts enter the fact book. Selected research leads go to the scouts with their sources and open questions.
 
 4. **Find and select opportunities.** Three agents examine the approved facts in parallel.
 
@@ -27,7 +64,7 @@ One cycle has three human decisions. The owner chooses which claims to accept, w
    - The **capability scout** looks for work the ecosystem has the tools or resources to do.
    - The **market scout** looks for an approach that has worked elsewhere and could apply here.
 
-   Scouts can combine multiple reviewed sources into a new idea. The review distinguishes sourced observations from the proposed arrangement and identifies how repeat usage would reach Livepeer. The editor records why each idea was kept, merged, deferred or excluded. The owner selects which ideas go into planning.
+   Scouts can combine multiple reviewed sources into a new idea. They look for a payer, a unit the buyer would purchase and evidence of repeat demand. For model workloads they compare the cost per accepted result with a larger model and the buyer's current method. The editor records why each idea was kept, merged, deferred or excluded. The owner selects which ideas go into planning.
 
 5. **Review the plan.** The plan writer proposes the next action, who would own it, what it would cost, how to measure the result and when to stop. If the buyer or delivery route is uncertain, the plan can investigate that question first. The owner can keep all, some or none of the recommendations and research tests, and add feedback to each. A recommendation includes its dependent actions. Preview the selection, then sign once to finish the edition. Execution, spending and publication require separate decisions.
 
@@ -55,7 +92,7 @@ To plan incentives from Pendle yield tokens (YTs) held until maturity, put the r
 - [Developer overview and offline demo](docs/OVERVIEW.md) — follow one cycle and try the captioning example using only Python and the included sample data.
 - [Native worker guide](docs/TEMPORAL-NEXT.md) — install the locked dependencies, prepare private inputs, submit a signed review and recover a run. The command is `spe-temporal`.
 - [Live run guide](docs/LIVE-RUN.md), [truth loop](docs/TRUTH-LOOP.md) and [item review and memory](docs/REVIEW-AND-MEMORY.md) — run a real cycle, tell the runtime what is true, and review items one by one.
-- [Demo script](DEMO.md) — a ten-minute walkthrough of a live cycle.
+- [Live walkthrough](DEMO.md) — start an edition and follow its owner reviews in the browser.
 - [Offline wheel builder](scripts/build_offline_wheel.py) — package a committed revision with its Git ID. With the build backend cached, run `python3 scripts/build_offline_wheel.py HEAD --out-dir dist`.
 
 ## License

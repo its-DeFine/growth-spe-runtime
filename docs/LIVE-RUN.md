@@ -1,24 +1,14 @@
 # Run one local SPE cycle
 
-**A live local cycle ran on 1 December 2026.** It fetched the seven public feeds, ran the Knowledge and Opportunity stages on a local Temporal development server with live subscription model calls, and stopped for a signed review. No plan was produced.
+Choose where the worker runs and where you will sign each stage decision.
 
-## What actually ran
+| Run path | Start here |
+| --- | --- |
+| Local browser review | From the checkout root, run `scripts/run_live_cycle.sh --collect-only` to save public intake. Then [set up the local signer and open the artifact](#confirm-research-stages-from-the-artifact). |
+| Local worker with an external signer | [Prepare the private runtime and signer executables](#current-private-cycle-with-an-external-signer), then run `scripts/run_live_cycle.sh` with that runtime configuration. |
+| Unattended Linux guest | [Install the guest services](../deploy/pc2/containers/README.md). The guest runs the worker and Temporal. You review and sign from your enrolled device. |
 
-The collector saved cycle `live-20261201T155616Z` between 17:56:16 and 17:56:23 Athens time. Each row below identifies one HTTP response by the first 12 characters of its SHA-256 hash. The full hashes, source URLs, retrieval times and parsed records are in `deploy/local-live/state/public-sources.db`.
-
-| Source | Records | Response bytes | SHA-256 prefix |
-| --- | ---: | ---: | --- |
-| Latest forum topics | 30 | 40,795 | `2bc2d0e0f5c1` |
-| Documentation index | 1 | 68,356 | `fc423ce0a1ea` |
-| Go Livepeer releases | 3 | 89,772 | `b5d301fa43b0` |
-| Arbitrum finalized block | 1 | 1,964 | `2b2f1d6b4b36` |
-| Forum demand discussion | 13 | 91,152 | `0e5a178a263d` |
-| Forum yield discussion | 2 | 23,609 | `6712488a7380` |
-| Forum survey discussion | 1 | 29,415 | `27c5a0c170a9` |
-
-The runner admits the first record from each feed and labels this coverage partial. The Knowledge desks can read short excerpts. The fact book can cite the demand post, documentation index and release directly. A forum post establishes what someone reported. A finalized block establishes chain context.
-
-Temporal was listening on ports 7233 and 8233. The intake snapshot above started no workflows and used no model tokens. A later cycle the same day used a local signing key (`scripts/setup_local_trust.py`): Knowledge made 5 measured model calls (159,145 input and 1,416 output tokens) and its edition received a signed approval; Opportunity then made 4 measured calls (118,286 input tokens) and proposed no ideas. A live run needs the owner’s public review registry and current revocation file. A separate test exercised all three workflows on a disposable Temporal server with recorded model behaviour and a test signer. That test produced a three-stage HTML report.
+For an existing cycle, [find its report or resume it](#find-the-report-or-resume). The [1 December 2026 run record](#what-actually-ran) is at the end.
 
 ## Choose the public sources for a new cycle
 
@@ -34,7 +24,7 @@ New Knowledge reviews show dated research papers, competitor news and GPU market
 
 The shipped profile uses the wider intake for new cycles. To collect only the seven Livepeer sources, set `"source_catalog": "livepeer-7"`. Existing cycles keep their saved source list. The feed lists include each source's address and item limit. See the [Livepeer feeds](../src/spe_runtime/source_lists/livepeer.json), [competitor feeds](../src/spe_runtime/source_lists/competitors.json) and [world technology feeds](../src/spe_runtime/source_lists/world_technology.json).
 
-A catalog lists available feeds. A completed collection records what each feed actually returned. A cycle keeps its catalog when resumed. Checkpoints created before this setting use the original seven. If a source fails, resume the same cycle to reuse successful snapshots and retry the missing source.
+A catalog lists available feeds. A completed collection records what each feed actually returned. A cycle keeps its catalog when resumed. Checkpoints created before this setting use the original seven. If collection reports incomplete intake, resume the same cycle to reuse successful snapshots and retry missing sources. For the five optional editorial feeds in `gpu-market-v1`, an HTTP 403 is saved as unavailable coverage with no records. The cycle can continue with that gap.
 
 ## Review source choices and give the next run guidance
 
@@ -44,7 +34,7 @@ A catalog lists available feeds. A completed collection records what each feed a
 4. Open **World notebook**. SPE, Livepeer and Market each have a separate writing space. **Save privately** keeps the note on this machine. **Share with SPE as context** lets the configured research agents use it when forming suggestions. Share it before Knowledge starts to include it in that cycle and its later stages. **Share for source checks** asks the next run to check it against saved public evidence. Read its verdict and any quoted sources here. **Save for my signature** prepares a premise. Open that note’s terminal command to review and sign its exact text. Agents can then use it as an owner premise in the relevant Knowledge run.
 5. Use **Source updates** for a new link, a place to look, or advice about what to favor or skip. You can write here before the first search. Saving privately keeps the update local. Sharing lets the private researchers use it in future source and link choices. Only queries prepared from public inputs go to search services.
 6. Open **Next step**. **Save privately** keeps a notebook entry on your computer. The agents receive only the entries you explicitly share or sign. If this cycle has already selected its sources, newly shared questions wait for the next source selection. To use a note as owner input in the current, unstarted Knowledge stage, mark it as a premise before continuing.
-7. In browser confirmation mode, open **Open current stage review**. Your saved choices appear on the Knowledge artifact. Review the items and feedback, then choose **Go to the next stage**. Each review links to its workflow history in Temporal. The next artifact opens when ready. **Finish review** records the Plan decision. A rejected stage ends the cycle. With an external signer instead, choose **Set up YubiKey and continue** or **Continue to signed Knowledge review**. On macOS, the registered local launcher opens a new Ghostty window. It guides you through any remaining enrollment, presents each marked premise for signature and opens the actual stage review. Review the proposed claims and sign your choices there. Closing the preview simply ends the local editor.
+7. In browser confirmation mode, open **Open current stage review**. Your saved choices appear on the Knowledge artifact. Review the items and feedback, then choose **Go to the next stage**. Each review links to its workflow history in Temporal. The next artifact opens when ready. **Finish review** signs the Plan item choices. Only **Yes** items enter the final private Plan. If none are selected, the cycle closes without an approved Plan. A rejected stage ends the cycle. With an external signer, use the terminal command shown under **Next step**. On macOS with a registered local launcher, **Set up YubiKey and continue** or **Continue to signed Knowledge review** opens a new Ghostty window. Complete any required enrollment there, then review the marked premises and the stage decision. Review the proposed claims and sign your choices there. Closing the preview simply ends the local editor.
 
 To run source selection on an existing, complete intake before hardware enrollment, use `scripts/run_live_cycle.sh --select-sources`. It reads the saved records and reuses the same selection when resumed. Older claim drafts retain their original decisions alongside the new source review.
 
@@ -136,9 +126,11 @@ cycle still needs the authorized subscription, public sources and separate human
 
 ## Start the run
 
+The paths below use the shipped configuration. With a separate runtime, resolve its trust and state paths from the directory containing `SPE_RUNTIME_CONFIG`.
+
 1. Resolve live-call permission first. The intended route is the signed-in local `codex` command on the owner’s subscription. Keep API keys out of the configuration.
 2. Put the trusted public issuer registry in `deploy/local-live/trust/issuers.json` and its current revocation snapshot in `deploy/local-live/trust/revocations.json`. The default audience is `spe-local-live`. It needs an authorized `operator` and `final-reviewer`. The same person can hold both roles. Keep the signing key with the signer.
-3. Put any already signed operator statements in `deploy/local-live/state/inbox/` before starting. A plan needs a signed goal, an approved budget fact and a feasible proposal. The public feeds cannot establish the owner’s goal or budget. A later cycle uses the last signed edition as its parent.
+3. Put any already signed operator statements in `deploy/local-live/state/inbox/` before starting. An actionable plan needs a signed goal, a supported budget and a feasible proposal. Reviewed research questions with a private test can produce a research-only Plan. The public feeds cannot establish the owner’s goal or budget. A later cycle uses the last signed edition as its parent.
 4. From the repository root, run the following command and keep the terminal open.
 
 ```sh
@@ -155,13 +147,15 @@ On macOS, the runner opens the private report when a new stage is ready for revi
 
 While reviewing Knowledge, you can place vetted proposal terms in `deploy/local-live/state/planning.json`. Opportunity reads them after the edition is approved. The file names an approved `budget_fact_id` and its `budget_currency`. Its `ideas` object maps proposal IDs to the existing `IdeaInputs` type. Its `actions` object maps those IDs to lists of `PlanAction` records. Evidence references must match fact IDs and hashes in the approved edition. The runner freezes these terms for Plan. Missing funding or an unverified proposal can leave research questions and no plan. The [runner test](../tests_temporal/test_live_cycle.py) contains a complete example with synthetic inputs.
 
-Use a second terminal to sign. Set `PENDING` to the printed review-binding file. Set `ISSUER` and `KEY_ID` to the values in your public registry. Set `OPERATOR_KEY_REF` locally to your own signing-key reference. Choose a new `SIGNED` filename under the private state directory for each decision.
+Use a second terminal to sign. Set `PENDING` to the printed review-binding file. Set `ISSUER` and `KEY_ID` to the final reviewer in your public registry. Set `REVIEW_SIGNER` to the absolute path of that reviewer’s signing executable. For the local software signer installed above, use `$PWD/scripts/sign_local.sh`. Choose a new `SIGNED` filename under the private state directory for each decision.
 
 ```sh
+runtime_config=${SPE_RUNTIME_CONFIG:-deploy/local-live/runtime.json}
+active_config="$(dirname "$runtime_config")/active.json"
 uv run --frozen python -m spe_runtime.v2.live_review \
-  --config deploy/local-live/active.json --pending "$PENDING" \
+  --config "$active_config" --pending "$PENDING" \
   --issuer "$ISSUER" --key-id "$KEY_ID" --decision approve --out "$SIGNED" \
-  --sign-with openssl pkeyutl -sign -rawin -inkey "$OPERATOR_KEY_REF" -in /dev/stdin
+  --sign-with "$REVIEW_SIGNER"
 ```
 
 The helper shows the workflow, run and artifact hash. Type `approve` only after reading that draft. It verifies the signature against the public registry. For a rejection, use `--decision reject` and type `reject`. An existing external signer can also produce the native envelope. The format is [documented here](TEMPORAL-NEXT.md#bind-a-private-run).
@@ -169,24 +163,24 @@ The helper shows the workflow, run and artifact hash. Type `approve` only after 
 Submit the signed file with the admission and run ID printed by the waiting runner.
 
 ```sh
-uv run --frozen spe-temporal --config deploy/local-live/active.json \
+uv run --frozen spe-temporal --config "$active_config" \
   review "$ADMISSION" "$RUN_ID" approve "$SIGNED"
 ```
 
-Use the same decision in both commands. The worker verifies and records it before the next stage can start. The final success message requires three completed report sections, three approvals and at least one plan item.
+Use the same decision in both commands. The worker verifies and records it before the next stage can start. The final success message requires all three report sections to record signed approval or accepted changes. The Plan must contain an approved action or research item.
 
 ## Find the report or resume
 
 - The report stays at `deploy/local-live/state/reports/<cycle-hash>/report.html`. Beside it, `stages.json` holds the stage decisions. All three stages update the same report.
-- To interrupt, press Ctrl-C. The local worker exits. Run the same command to resume a pending cycle. The existing Temporal run, inputs and usage ledger stay in place. After inspecting a closed unsuccessful cycle, use `--new` to request a fresh one. An unresolved provider reservation still blocks calls.
+- To interrupt, press Ctrl-C. The local worker exits. Run the same command to resume a pending cycle. The existing Temporal run, inputs and usage ledger stay in place. After inspecting a closed unsuccessful cycle, use `--new` to request a fresh one. An unquantified provider call blocks new calls. Where an approved reservation covers an uncertain call, its held tokens still count against the applicable budgets.
 - The example configuration uses the shared model selected above. The admission limits in `deploy/local-live/runtime.json` are 600,000 tokens per stage and 6,000,000 per UTC month for this state directory. Codex reports actual usage after each call. It can exceed a single-call allowance. The ledger retains such a reply and stops further calls. Subscription billing was not measured.
 - To share one token limit across intake, Knowledge, Opportunity and Plan, set `budget.edition_tokens`. Existing stage and UTC-month limits still apply. For example, a fictional edition with a 9,000-token pool and a 20,000-token monthly limit can set both `edition_tokens` and `stage_tokens` to 9000, and `monthly_tokens` to 20000. Only unpriced token routes can make new calls under this policy.
 
 For an already qualified edition, stop its runner and worker using the deployment procedure. Retain the original active configuration and prepare a sibling copy with only the token budgets changed. Use the active configuration that lists every admitted stage. Record the budget decision before installing the new configuration and restarting the same edition.
 
 ```sh
-python -m spe_runtime.v2.edition_budget transition --previous-config OLD_ACTIVE --config NEW_ACTIVE --cycle CYCLE
-python -m spe_runtime.v2.edition_budget status --config NEW_ACTIVE --cycle CYCLE
+uv run --frozen python -m spe_runtime.v2.edition_budget transition --previous-config OLD_ACTIVE --config NEW_ACTIVE --cycle CYCLE
+uv run --frozen python -m spe_runtime.v2.edition_budget status --config NEW_ACTIVE --cycle CYCLE
 ```
 
 The status shows measured tokens, the full bounds held for unresolved calls and the remaining allowance for the edition and month. An unquantified call leaves the applicable remainder unknown. A budget transition preserves original admission pins, call records and retry decisions.
@@ -195,10 +189,11 @@ The status shows measured tokens, the full bounds held for unresolved calls and 
 
 ## Use the truth commands
 
-The runner writes a normal qualified configuration at `deploy/local-live/active.json`. It keeps one Knowledge admission, one state directory and the same task, revision, coordination and release across cycles. Point the `spe-truth` commands at that file. The `truth` section in the base config names your operator, key ID, inbox and signer. The runner preserves that section.
+The runner writes a normal qualified configuration at `deploy/local-live/active.json`. It lists the current cycle’s admitted stages, including the Knowledge admission used by the truth commands. The state directory and the task, revision, coordination and release identifiers carry across cycles. Point the `spe-truth` commands at that file. The `truth` section in the base config names your operator, key ID, inbox and signer. The runner preserves that section.
 
 ```sh
-export SPE_TRUTH_CONFIG="$PWD/deploy/local-live/active.json"
+runtime_config=${SPE_RUNTIME_CONFIG:-deploy/local-live/runtime.json}
+export SPE_TRUTH_CONFIG="$(dirname "$runtime_config")/active.json"
 uv run --frozen spe-truth proposals
 uv run --frozen spe-truth eval show "$RUN_ID"
 ```
@@ -209,6 +204,26 @@ The evaluation command uses the Temporal **run ID**. A later cycle consumes fact
 
 After collecting the public inputs, run `scripts/review.sh discover`. This runs discovery, opens its private review on the Mac and keeps the form available until you close it. The normal Knowledge runner also performs discovery before a new admission. For the machine-readable result alone, run `scripts/run_live_cycle.sh --discover-sources`.
 
-Astra names a gap in the evidence, chooses where to look and writes up to three public queries. It can search community-submitted web links on Hacker News, public repositories on GitHub and scholarly publications on Crossref. Read the gap, query and reason beside each search. For example, a repository may show how a developer integrated a video tool. Evidence of paying customers requires a different source.
+The configured research model proposes a menu of up to six public queries and selects up to three to run. New cycles can search Hacker News, GitHub, Crossref and procurement notices on Tenders Electronic Daily. Older discovery checkpoints keep their original three indexes. Read the gap, query and reason beside each search. For example, a repository may show how a developer integrated a video tool. Evidence of paying customers requires a different source.
 
 Rate the search and each link separately. Share a rating to guide future research. The search services receive only public queries. The private results file is `state/source-discovery.json` under the configured runtime directory. Its links are leads for review. Model calls use the existing Knowledge budget. Repeating the command reopens the recorded result.
+
+## What actually ran
+
+**Historical record, 1 December 2026.** A live local cycle ran that day. It fetched the seven public feeds, ran the Knowledge and Opportunity stages on a local Temporal development server with live subscription model calls, and stopped for a signed review. No plan was produced.
+
+The collector saved cycle `live-20261201T155616Z` between 17:56:16 and 17:56:23 Athens time. Each row below identifies one HTTP response by the first 12 characters of its SHA-256 hash. On that installation, the collector stored the full hashes, source URLs, retrieval times and parsed records in `deploy/local-live/state/public-sources.db`.
+
+| Source | Records | Response bytes | SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| Latest forum topics | 30 | 40,795 | `2bc2d0e0f5c1` |
+| Documentation index | 1 | 68,356 | `fc423ce0a1ea` |
+| Go Livepeer releases | 3 | 89,772 | `b5d301fa43b0` |
+| Arbitrum finalized block | 1 | 1,964 | `2b2f1d6b4b36` |
+| Forum demand discussion | 13 | 91,152 | `0e5a178a263d` |
+| Forum yield discussion | 2 | 23,609 | `6712488a7380` |
+| Forum survey discussion | 1 | 29,415 | `27c5a0c170a9` |
+
+That run admitted the first record from each feed and labeled its coverage partial. The Knowledge desks could read short excerpts. The fact book could cite the demand post, documentation index and release directly. A forum post establishes what someone reported. A finalized block establishes chain context.
+
+Temporal was listening on ports 7233 and 8233. The intake snapshot above started no workflows and used no model tokens. A later cycle the same day used a local signing key (`scripts/setup_local_trust.py`): Knowledge made 5 measured model calls (159,145 input and 1,416 output tokens) and its edition received a signed approval; Opportunity then made 4 measured calls (118,286 input tokens) and proposed no ideas. A live run needs the owner’s public review registry and current revocation file. A separate test exercised all three workflows on a disposable Temporal server with recorded model behaviour and a test signer. That test produced a three-stage HTML report.

@@ -1,94 +1,68 @@
-# Adapter increment — 2026-11-15
+# Source and model adapters
 
-This is implementation, not live-source/host acceptance. Base `42c1b1f` and its 20 tests
-remain retained. All added integration tests use synthetic data and HTTPX MockTransport.
+## Public sources
 
-## Official Discord bot transport
+The live runner uses a catalog of public endpoints. The collector checks the
+source policy, saves a bounded snapshot and reuses it on retry for the same
+operation. A snapshot records the source, retrieval time and coverage. A
+missing item does not delete a previous record. For a designated optional
+editorial feed, HTTP 403 records a coverage gap for that cycle.
+[Source catalog](../src/spe_runtime/source_catalog.py) · [Public collector](../src/spe_runtime/public_sources.py)
 
-`DiscordHTTP` issues a real HTTPX streaming GET to the fixed
-`https://discord.com/api/v10/channels/{channel_id}/messages` endpoint. It sends Bot auth
-only, disables redirects, caps bytes, sets timeouts, and keeps credentials/provider error
-bodies out of persisted state. Supply the host's already approved client and bot credential
-in memory; no credentials were loaded or requests to Discord messages made in this slice.
-
-`DiscordCollector.step(scan, scope, policy, limit)` performs at most one page request.
-Its durable `source_scans` journal binds scan name to adapter version, reviewed grant,
-guild/channel, fixed exclusive retention bounds and page size. It walks `before=min(ids)`
-until the boundary/short page; opening a later window provides incremental new-message
-collection. The normalized page is staged **before** store ingestion, then applied under
-a stable page operation ID. Restart after ingestion but before cursor commit replays the
-staged page, not a new network response. No missing-message inference or writes to Discord.
-
-**Important API boundary:** `before` and `after` cannot be combined. A final page can contain
-messages older than `after_id`. Scope separately requires
-`boundary_page_access_confirmed=True`; the host must have read permission for the returned
-page, not just retained messages. Older records are discarded before persistence. If the
-source permission excludes those reads, use a scoped permitted export, not this transport.
-
-Creation/edit ISO timestamps provide per-record microsecond versions; message snowflakes
-provide pagination only. Reconciliation windows pick up edits; trusted export tombstones
-with a strictly newer version delete records. Old overlap cannot resurrect a newer deletion.
-Same-version divergent content quarantines the page without advancing the scan. Every
-change uses the existing store's conservative review invalidation. Canonical UTC timestamps
-avoid conflicting versions caused only by alternative timezone spellings.
-
-401/403 persist an access-denied stop (subsequent calls do not re-request); redirects/404 never become deletions; 429 and transport/5xx failures persist
-next-at and a conservative bot-wide pause across the same store. Five failures stop for host
-review. No sleep/retry loop or scheduler is introduced. One caller must serialize all uses
-of the same bot/store (existing host lock/ownership); sharing this bot across separate stores
-would require shared rate-limit coordination and is **not** qualified here. Gateway
-MESSAGE_UPDATE/DELETE streaming and attachment/thread discovery are not implemented.
-Empty content is not proof of access or of an empty message; host confirmation of content
-intent/access remains mandatory. Attachments/authors are not retained or fetched.
+For Discord, `discord_request` constructs parameters for a bot message-list
+request, and `retry_delay` interprets rate-limit responses. These helpers
+return data to a caller. This package includes no Discord collector or bot
+login. [Source helpers](../src/spe_runtime/sources.py)
 
 ## Permitted exports
 
-`load_export(path, policy, now)` accepts a bounded JSON envelope with exactly
-`schema_version: 1` and `records`. It rejects embedded policy/grant claims, string booleans,
-future observations, mixed sources and oversized input. The separate trusted policy supplies
-access, model, publication and training permissions. No exporter or user-account scraper is
-assumed. See `examples/*.fixture.json` for the **synthetic** contract.
+`load_export(path, policy, now)` accepts a JSON object with exactly
+`schema_version: 1` and `records`. A separate trusted policy controls ingest,
+model processing, publication and training. Each record needs a matching
+source ID, a stable record ID and a nonnegative integer version cursor.
+Deletions require explicit tombstones. Up to 1,000 records and 2,000,000
+input bytes are accepted. [Synthetic export](../examples/export.fixture.json) ·
+[Export validation](../src/spe_runtime/sources.py)
 
-Producers must supply stable record IDs and monotonically increasing record-version cursors,
-including explicit tombstones. For a source shared with the REST adapter use the same UTC
-microsecond version domain, or keep separate source IDs; do not mix message IDs and edit
-versions. Empty exports/absent IDs do not delete existing records.
+## Run a synthetic export to private review
 
-## Model boundary (no provider executor)
-
-`prepare_request` checks current ingest/model permissions, input size and grant revision,
-then returns an explicit untrusted-evidence field plus JSON Schema. The host reserves its
-worst-case tokens/currency using the existing budget ledger before any provider call.
-`validate_response` uses strict Pydantic schemas, bounded exact quotes, evidence revision
-binding, known source IDs and trusted provider usage. It rejects invented citations/quotes,
-unknown fields (including approval instructions), stale input and usage above reservation.
-URLs come from the original normalized evidence, never model output. Duplicated extracts
-are removed deterministically. Output remains attributed claims needing human review,
-not established facts or reference answers. This boundary is callable and tested but is
-**not wired into the graph baseline**; provider choice, metering, uncertain-call recovery,
-quality evaluation and native runtime executor remain engineering work. No model calls.
-
-## Single-host export-to-review command
+Start a local Temporal development server as shown in the
+[Temporal demo](OVERVIEW.md#run-the-temporal-demo-locally). In another
+terminal at the repository root, sync the dependencies and run the commands
+below. The example creates a fresh permission for the bundled synthetic
+records. The checked-in example grant has a historical expiry. Use an
+authorized, current grant for any real source.
 
 ```sh
-LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false uv run python -m spe_runtime.host \
-  --grant examples/grant.fixture.json --context examples/context.fixture.json \
-  --export examples/export.fixture.json --state-dir .runtime/export-canary \
-  --output-dir .runtime/export-canary-output
+uv sync --locked
+work_dir=$(mktemp -d)
+uv run --locked python - "$work_dir/grant.json" <<'PY'
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import sys
+
+grant = json.loads(Path("examples/grant.fixture.json").read_text())
+assert grant["source_id"] == "synthetic-export"
+grant["expires_at"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+Path(sys.argv[1]).write_text(json.dumps(grant))
+PY
+SPE_TEMPORAL_ADDRESS=127.0.0.1:7233 uv run --locked python -m spe_runtime.host \
+  --grant "$work_dir/grant.json" --context examples/context.fixture.json \
+  --export examples/export.fixture.json --state-dir "$work_dir/state" \
+  --output-dir "$work_dir/report"
 ```
 
-This invokes the actual reporting graph and checkpoint/review interrupt. It does not
-accept approvals. Local command stdout contains status/hash only; private report JSON,
-escaped HTML and review manifest are written atomically with mode 0600. State/output
-parent directories are created mode 0700. Run under a private service account/umask; do
-not provide public/shared directories or untrusted grant/context files.
+The command prints the status and artifact digest. Open
+`$work_dir/report/report.html` for the draft and
+`$work_dir/report/manifest.json` for the pending review. Repeat the final
+command with the same inputs and state directory to reopen the workflow. A changed
+export or grant needs a new operation ID. The manifest records local draft
+status and any missing external receipt linkage. [Export host](../src/spe_runtime/host.py)
 
-`flock` refuses overlapping writers. A durable input fingerprint rejects operation reuse
-with different data/grants/context; retries reopen the same LangGraph thread and do not
-re-ingest or regenerate dataset observations. Source corrections need a new operation.
-The trusted host must obtain actual task/revision receipts and keep one stable operation
-per input/due slot. Thread hashes are local identities, **not** fabricated native run IDs.
-The manifest explicitly reports missing native attempt linkage and external dataset delivery.
+## Model calls
 
-This closes the local one-shot command path, not production database/HA/backups, native
-review resolution, approved live source ingestion, remote dataset transport or cron acceptance.
+The native worker uses per-role provider routes and records reservations,
+measured usage and saved replies in its ledger. The synthetic export above
+makes no model call. See the [native worker guide](TEMPORAL-NEXT.md#switch-models-and-cap-spend)
+for supported routes, budgets and recovery.

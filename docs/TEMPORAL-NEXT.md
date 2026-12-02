@@ -1,37 +1,32 @@
 # Native Temporal worker
 
-This is the supported entry point for the next private SPE build. It runs the
-existing Knowledge, Opportunity and Plan workloads from pinned inputs. It does
-not use the agent platform, LangGraph, a model fallback, or a call to the older host
-commands. The qualified command starts one explicitly admitted workload at a
-time. Use a shared cycle ID to report the edition, opportunities and plan
-together. The command does not schedule future work or publish results.
+The `spe-temporal` command runs Knowledge, Opportunity and Plan from pinned
+inputs. Start one admitted stage at a time. A shared cycle ID groups their
+private reports. For the runner that connects the three stages and presents
+the selection forms, use the [private cycle guide](LIVE-RUN.md).
 
 ## Install and verify
 
-- Run `uv sync --frozen` and `uv run --frozen pytest`. Default discovery uses
-  `tests_temporal/`. The older graph tests remain in `tests/` for the older
-  runtime, not as tests of this package.
-- The standalone tests include SDK replay of all 30 retained histories. To also
-  run the local-server cases, set `SPE_AB_SHARED` to the shared B2 directory
-  (in the original lab it is found beside the checkout). It holds the immutable
-  reply and input recordings. Set `SPE_AB_TEMPORAL` to the pinned Temporal CLI
-  if not using the lab copy. For shared acceptance, run
-  `shared/run-suite-b2.sh /path/to/this/checkout` from the B2 lab.
-- Public CI installs the official Temporal CLI and runs the full standalone
-  suite against local servers. The grading tests use a disposable Phoenix
-  service with a synthetic project. Pytest lists three collection skips and one
-  report-test skip when the external B2 recordings are absent. Those entries
-  cover ten lab cases. CI fails on any other skip. Full lab qualification also
-  requires the original S11 and V2 files in `tests/fixtures/` and the old worker
-  at `73bde03`. When the old commit is outside the checkout's history, set
-  `SPE_AB_BASELINE_ARCHIVE` to a trusted Git archive of its worker, source
-  and contract fixture. The recovery test checks the embedded commit ID.
-- The retained replay archive contains 26 pre-child histories from the
-  baseline lane’s `run.PtR159` (flat B2 base `73bde03`) and the native
-  parent plus three children from the reference build `8de913b` archive-test `run.cNjoEd`.
-  Archive SHA-256: `829c9f21269e3b43671a86a267b98334efe76ab427c584eaa7d9f31ff0b3de22`.
-  These are synthetic inputs, decisions and model replies.
+- Run `uv sync --locked` and `uv run --locked pytest -ra` from the repository
+  root. The published suite is in `tests_temporal/`. Install the Temporal CLI
+  on your PATH to run the local-server tests. The CI workflow pins the CLI version.
+- Public CI also supplies a disposable Phoenix service for the two native
+  grading tests. On a local run, those tests skip when their endpoint variables
+  are unset.
+  [CI service setup and environment](../.github/workflows/ci.yml)
+- Ten additional B2 lab cases need the original external recordings. When
+  absent, pytest reports three collection skips and one report-test skip.
+  Public CI fails on any other skip. To run these cases, point `SPE_AB_SHARED`
+  to the B2 directory containing the recorded replies and inputs. Set
+  `SPE_AB_TEMPORAL` to the CLI binary if needed. Supply the original S11 and
+  V2 files in `tests/fixtures/`. For the recovery case, supply Git commit
+  `73bde03` or set `SPE_AB_BASELINE_ARCHIVE` to a trusted Git archive of
+  that commit's worker, source and contract fixture. The test checks its
+  embedded commit ID.
+- The [replay archive](../tests_temporal/fixtures/b2-histories.tar.gz) ships
+  with this checkout. The [SDK replay test](../tests_temporal/test_b2_replay.py)
+  replays its 26 flat workflows and a parent with three children using synthetic
+  inputs, decisions and model replies.
 
 ## Bind a private run
 
@@ -96,8 +91,7 @@ specific model nodes. An explicit `fallback` slot is used only if a workflow
 asks for it; the router never silently changes providers on failure. Drain
 active runs before changing the routed models, caps or live setting; recovery
 requires the same pinned values. Keep `live_models: false` until the owner
-separately authorizes a live run. No call to any provider was made to qualify
-this branch.
+separately authorizes a live run. The published tests use synthetic replies.
 
 - Codex and Claude use their provisioned local subscription login. Only the
   required user/config launch environment is inherited; no API credential is
@@ -112,8 +106,11 @@ this branch.
   price source, and matching per-stage and monthly amounts. Other routes use
   per-stage and monthly token limits. The worker checks the full next-call
   allowance before sending. The month is UTC and is shared by the same state
-  holder across roles and runs. A measured overrun or unmeasured reply is
-  retained but cannot enter the workflow as a usable reply.
+  holder across roles and runs. The ledger retains measured overruns and
+  uncertain calls. For an enrolled subscription edition, an authorized decision
+  can accept an existing measured reply when only the output limit was exceeded
+  and total usage fits the original reservation. This reuses the saved reply.
+  [Edition budget](../src/spe_runtime/v2/edition_budget.py)
 
 ## Recover without resending
 
@@ -128,12 +125,13 @@ it with real data.
 A retry reuses committed Activity outputs, approval consumption and model
 replies. If the worker stopped after a provider reservation but before saving
 its reply or usable usage, new calls stop, including across a month boundary.
-The original call is **not** retried. Preserve the row and reconcile it against
-the provider’s records before resuming spending; this build has no automated
-reconciliation or external sending. Do not remove the row to bypass the hold.
+The original reservation remains held. An operator can authorize one separate
+replacement for an eligible research call. A bounded supervisor can approve
+eligible requests within standing operator limits. Preserve the original row
+and its unknown usage. [Provider ledger](../src/spe_runtime/v2/provider_ledger.py) ·
+[Scoped recovery](../src/spe_runtime/v2/capability_recovery.py)
 
 Store the state, Temporal history (which can include signed envelopes) and
 Phoenix traces privately. Use a short deployment-specific retention period
 approved for the source data; support a paired backup and secure deletion
-policy before admitting real data. Only durable same-holder process recovery
-has been tested, not a multi-host failover or a production rollout.
+policy before admitting real data. The recovery procedure above assumes one state holder.

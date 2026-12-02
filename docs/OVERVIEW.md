@@ -10,9 +10,9 @@ Each entry answers a named question and records a value, date and status. A fact
 
 An **edition** is one version of the book. Each new edition records its parent, which facts changed and why. Only a signed human approval makes a draft eligible to serve as the next round's starting point. [Fact and statement fields](../src/spe_runtime/v2/operator_intake.py) · [Edition and change records](../src/spe_runtime/v2/knowledge_edition.py)
 
-## One daily cycle
+## One edition
 
-Temporal is the software that remembers where a run stopped, including whose decision it needs. A worker is the process that does the work. The native worker starts one stage at a time. The timing policy calls for Knowledge every 24 hours and Opportunity every 72 hours. Plan follows a completed Opportunity stage when the plan inputs have changed. The policy defaults to off. Starting the worker does not install a timer. [Timing policy](../src/spe_runtime/v2/cadence_runner.py) · [Native worker guide](TEMPORAL-NEXT.md)
+Temporal remembers where an edition stopped and which human decision it needs. You can start a private cycle manually. The optional guest scheduler checks at 17:00 UTC each day. Starting on its configured first edition date, every third day is an edition day. A new schedule starts paused. The edition runs Knowledge, then Opportunity and Plan as the signed choices permit. [Edition clock](../src/spe_runtime/v2/edition_clock.py) · [Schedule registration](../src/spe_runtime/v2/guest_cadence.py) · [Native worker guide](TEMPORAL-NEXT.md)
 
 ```mermaid
 flowchart TD
@@ -21,23 +21,23 @@ flowchart TD
     K --> E["Draft fact book"]
     E --> H["Human reviews this edition"]
     H -->|Approved| B["Reviewed fact book"]
-    B -->|When due| O["Opportunity checks candidate ideas"]
+    B -->|Approved facts and research leads| O["Opportunity checks candidate ideas"]
     O -.->|Missing fact| K
-    O -->|Reviewed opportunity and changed inputs| P["Plan drafts a proposal"]
-    P -->|Signed approval| Q["Private plan for the owner"]
+    O -->|Selected opportunities| P["Plan drafts a proposal"]
+    P -->|Signed selection| Q["Private plan for the owner"]
 ```
 
 1. **Start with a known edition.** The operator supplies the last approved edition, permitted source records and a snapshot of the operator inbox. For example, a release note can support a fact about a new feature. A signed inbox statement can supply a fact, correct a previous statement or set a goal. The worker checks the signer and the statement before accepting it. It uses digital fingerprints to identify the exact inputs.
 2. **Work out what changed.** On a reporting day, four desks cover Livepeer, technology, markets and the SPE. Knowledge brings their findings together, records missing evidence and prepares a draft edition. A quiet day can end without a new edition. Partial coverage stays visible.
 3. **Review the evidence.** An automated reviewer flags issues. A human can approve the exact draft, reject it or request a change. For example, if a chain balance conflicts with an operator's statement, the book can mark the balance as disputed and ask for an explanation.
-4. **Test the case for an idea when Opportunity is due.** The operator starts this stage with a reviewed edition, growth goals, dated incentive rules and earlier outcomes. Opportunity compares ways to help operators, tools or applications, including the option of no incentive. A missing fact can produce a question for Knowledge. Other ideas can still be assessed.
-5. **Read the proposed action.** For a reviewed opportunity with enough support, Plan can propose an owner, cost, action, measure, due date and stop rule. Its own signed review governs whether it enters the owner's private queue. The operator can use the same cycle ID across stages to collect their results in one report.
+4. **Test the case for an idea.** Opportunity uses a reviewed edition, the owner’s selected research leads, growth goals, dated incentive rules and earlier outcomes. Three scouts examine buyer need, available capabilities and approaches that worked elsewhere. Opportunity compares ways to help operators, tools or applications, including the option of no incentive. A missing fact can produce a question for Knowledge. Other ideas can still be assessed.
+5. **Read the proposed action.** For a reviewed opportunity with enough support, Plan can propose an owner, cost, action, measure, due date and stop rule. The owner can select individual recommendations and research tests and sign the resulting Plan. The operator can use the same cycle ID across stages to collect their results in one report.
 
 ## What a reader can see
 
 In a private run, open `report.html` or `report.md` in the report directory printed by `spe-temporal start` when a cycle ID is supplied. Start with **What changed**. Look for the previous and new values and follow the dated source link when one is available. **Open gaps** lists unresolved questions. **Owner’s decision** shows whether a stage is waiting for a signed answer. [Report implementation](../src/spe_runtime/v2/run_report.py)
 
-The Apache 2.0 license covers the runtime source. The repository also includes invented inputs that anyone with a copy can try. Real source exports, inbox statements, run histories and reports stay private. The runtime treats source access and publication as separate permissions. A public edition needs a separate editorial decision and publication step. [License](../LICENSE) · Source handling
+The Apache 2.0 license covers the runtime source. The repository also includes invented inputs that anyone with a copy can try. Real source exports, inbox statements, run histories and reports stay private. The runtime treats source access and publication as separate permissions. A public edition needs a separate editorial decision and publication step. [License](../LICENSE) · [Source handling](ADAPTERS.md)
 
 ## Run the offline demo
 
@@ -61,7 +61,7 @@ Open `resolve.json` in the printed directory. Under `result.captions.result`, th
 
 ### Run the Temporal demo locally
 
-For a synthetic report you can open in a browser, the Temporal demo runs reporting, opportunities and incentives with simulated approvals. It requires Python 3.12 or 3.13, `uv` and the Temporal CLI (the repository used CLI 1.5.1). Install the locked Python dependencies once with `uv sync --frozen`. [Demo source](../src/spe_runtime/demo.py)
+For a synthetic report you can open in a browser, the Temporal demo runs reporting, opportunities and incentives with simulated approvals. It requires Python 3.12 or 3.13, `uv` and the Temporal CLI. The release CI uses CLI 1.10.1. Install the locked Python dependencies once with `uv sync --locked`. [Demo source](../src/spe_runtime/demo.py)
 
 In one terminal, start your own local development server.
 

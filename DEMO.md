@@ -1,47 +1,44 @@
-# SPE runtime v0.5.0: live demo script
+# Walk through a live SPE cycle
 
-This is a real run with live Livepeer sources, live model calls and real Temporal workflows. Nothing here is a mock-up.
+Follow one edition from source collection to the owner's decisions in Knowledge, Opportunity and Plan. This walkthrough uses the shipped local configuration, live public sources, an authorized Codex subscription and browser confirmation on macOS. For a first look with no model calls or signing setup, use the [offline captioning demo](docs/OVERVIEW.md#run-the-offline-demo).
 
-## Before you start (5 minutes before)
+## Prepare a local checkout
 
-1. Terminal 1: `temporal server start-dev --ip 127.0.0.1 --ui-port 8233 --db-filename ~/.spe-local/temporal.db`
-2. Open the dashboard: http://localhost:8233
-3. Terminal 2, from the repo root: `uv sync --frozen`
-4. First time only: `uv run --frozen python scripts/setup_local_trust.py`. This creates your local signing key in `~/.spe-local/`, which never leaves the Mac.
+Use a fresh checkout, Python 3.12 or 3.13, uv, the Temporal CLI and a signed-in Codex CLI with access to the configured model. Run the commands from the repository root. Check the model and token limits in the [local configuration](deploy/local-live/runtime.json) before making live calls.
 
-## The demo (about 10 minutes)
-
-| Step | What you do | What you say |
-|---|---|---|
-| 1 | Show the dashboard | "Every cycle is a durable Temporal workflow. If a worker crashes, it resumes where it left off and nothing is sent twice." |
-| 2 | `scripts/run_live_cycle.sh` | "It fetches 7 public Livepeer sources right now: forum, docs, go-livepeer releases, the Arbitrum chain." Point at the record counts as they print. |
-| 3 | Click the printed workflow link | "This is the run, live. Each desk is a step: Livepeer, world and technology, market, SPE, then a reviewer." |
-| 4 | Open the printed `report.html` | "This is the fact book: dated, sourced facts in three views. Every fact links to its source." |
-| 5 | Approve the edition (commands below) | "Nothing enters the fact book without a signed human decision." |
-| 6 | Add a truth: `uv run --frozen spe-truth add "<your statement>" --view livepeer --expires 7d` | "We tell it what is true in plain words. It treats this as true from the next run." |
-| 7 | `uv run --frozen spe-truth proposals`, then `spe-truth approve <id>` | "The agents propose facts. Only the ones we approve get in." |
-| 8 | `uv run --frozen spe-truth eval set <run-id> --score 70 --note "..."` | "Every run is scored. We can revise the score, and our feedback goes into the next run." |
-| 9 | `scripts/run_live_cycle.sh --new` and open the new report | "The next run shows our truth under **Current truths** and our note under **Feedback applied**." |
-
-Reviewing (step 5) happens in a second terminal tab, in two steps:
+In one terminal, install the locked dependencies and start Temporal. Keep it running during the demo.
 
 ```sh
-scripts/review.sh          # opens the report and prints the summary; signs nothing
-scripts/review.sh items    # opens a local page: tick the items to keep, comment on the rest, sign once
+uv sync --locked
+mkdir -p -m 700 .runtime
+temporal server start-dev --ip 127.0.0.1 --port 7233 --ui-port 8233 --db-filename .runtime/temporal.db
 ```
 
-`scripts/review.sh approve` or `scripts/review.sh reject` decides the whole draft in one go. Comments and left-out items come back in the next report under **Your earlier comments**, and an unchanged fact is not reported as new again.
+In a second terminal, collect the public sources. This step prints what the feeds returned and saves the intake locally. It uses no model calls.
 
-Point `spe-truth` at the live config first: `export SPE_TRUTH_CONFIG="$PWD/deploy/local-live/active.json"`.
+```sh
+scripts/run_live_cycle.sh --collect-only
+```
 
-## If something goes wrong on stage
+## Follow the agents and review their work
 
-- Each live cycle takes a few minutes, because every desk makes a real model call. Start one before you talk, and show the finished one from earlier in the dashboard.
-- If a model call fails, the cost gate stops further calls and the report says so. That is the safety design working. Show the report and say so.
+For the local browser walkthrough, initialize the software signer and start the review runner. It uses the intake you just collected. The model work begins here. Keep this terminal open. The signer runs under your local account, so use this mode on a machine you trust. For an owner-controlled external signer, follow the [external signing guide](docs/LIVE-RUN.md#current-private-cycle-with-an-external-signer).
 
-## What is next (say it honestly)
+```sh
+uv run --frozen python scripts/setup_local_trust.py --artifact-click
+scripts/review.sh artifact
+```
 
-- Phoenix evaluation and tracing on every run. The scores exist today; the Phoenix view comes next.
-- An always-on deployment with a public dashboard link.
-- One public report every 3 days, posted on the site.
-- An open-source release with a forum thread for feedback.
+Open [Temporal Web](http://localhost:8233) and choose **Workflows** in the default namespace. The runner prints a direct history link and report path as each stage starts. Source selection and discovery come before the Knowledge desks appear there. On macOS the runner opens each available stage review in your browser.
+
+| Stage | What to look for | Your decision |
+| --- | --- | --- |
+| Knowledge | Four desks review Livepeer, technology, markets and SPE resources. Open a source and compare it with the claim. | Select the facts and research leads to carry forward. Add feedback where useful and choose **Go to the next stage**. |
+| Opportunity | Three scouts examine buyer demand, available capabilities and ideas from other markets. Inspect the shortlist and its evidence gaps. | Select the ideas to develop and choose **Go to the next stage**. An empty shortlist can end the cycle here. |
+| Plan | Read the proposed actions or research tests, the checkpoint and the reasons to stop. | Select the items to keep and choose **Finish review**. The result is a private plan. Spending and outreach need separate decisions. |
+
+If you close an unfinished browser review, reopen its link from the running terminal. If you stopped the runner, use `scripts/review.sh artifact` again to resume the same open edition. The private report records completed decisions. A missing usage receipt can block further model calls. Read the reported reason before starting another edition. [Live run and recovery guide](docs/LIVE-RUN.md)
+
+## See how feedback carries forward
+
+The review forms accept item-level feedback. The runtime also supports signed owner statements, run-level scores and optional human or agent grading in Phoenix. The [truth and feedback guide](docs/TRUTH-LOOP.md) includes a local two-cycle demonstration with recorded model replies. For grading individual agent outputs and passing selected feedback to the next run, see [Phoenix grading](docs/PHOENIX-GRADING.md).

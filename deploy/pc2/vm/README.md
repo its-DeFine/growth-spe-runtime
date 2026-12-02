@@ -1,6 +1,6 @@
 # Provision a private SPE guest
 
-Run this from an existing, authorized Linux libvirt operator account. The guest uses KVM, two vCPUs, 3 GiB of RAM, a 24 GiB sparse disk and an unused private IPv4 /28. It boots Debian 13 with UEFI. Docker and the QEMU guest agent start at boot. Its network and VM have libvirt autostart enabled. The host needs libvirt, virt-install, qemu-img, cloud-localds, Python libvirt bindings and the Open Virtual Machine Firmware (OVMF).
+From an authorized Linux libvirt operator account, run the commands below in the checkout’s `deploy/pc2/vm` directory. The guest uses KVM, two vCPUs, 3 GiB of RAM, a 24 GiB sparse disk and an unused private IPv4 /28. It boots Debian 13 with UEFI. Docker and the QEMU guest agent start at boot. Its network and VM have libvirt autostart enabled. The host needs KVM and libvirt, including `virsh`, `virt-xml-validate` and the Python libvirt bindings. The provisioner also uses `ip`, `virt-install`, `qemu-img`, `cloud-localds` and the Open Virtual Machine Firmware (OVMF).
 
 1. Read the existing domains, networks, routes and pool capacity. Choose a new name, an unused private subnet and an existing storage pool.
 2. Download the dated generic cloud image from the official Debian HTTPS location in `provision.py`. Verify the SHA-512 against the release's `SHA512SUMS`. The provisioner checks the pinned digest again.
@@ -10,7 +10,7 @@ Run this from an existing, authorized Linux libvirt operator account. The guest 
 python3 provision.py "$DOMAIN" "$PRIVATE_SUBNET" "$VERIFIED_CLOUD_DISK" "$NEW_WORK_DIRECTORY" --pool "$POOL"
 ```
 
-4. After cloud-init installs the signed Debian packages, verify the guest and Docker.
+4. After cloud-init installs the signed Debian packages, verify the guest and Docker. The transfer check creates a temporary file under guest `/run`, verifies that a duplicate upload preserves it, and removes it.
 
 ```sh
 python3 verify.py "$DOMAIN" "$NEW_WORK_DIRECTORY/identity.json"

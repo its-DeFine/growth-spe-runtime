@@ -1,26 +1,10 @@
-# W1 → W2 private offline contract, v1
+# Offline Knowledge → Opportunity replay
 
-**Implemented here: an executable boundary and synthetic replay. Not deployed.**
-The chief agent independently reviews this change. The fixture's `synthetic:chief` is a test
-identity, not the chief agent's acceptance or an authenticated production approval.
-
-## Scope and baseline
-
-Source: own-private `owner-handoffs/livepeer-two-workloads-20261123/Owner-brief.md`
-(full 381 lines) and adjacent `Workflow-atlas.pdf` (all ten pages, especially 1,
-4, 5 and 9). The owner's 23 November Knowledge-only lookup policy governs.
-
-Baseline `ab2c5e5` is unchanged: `public_host.validate_upstream` accepts a pinned
-`awaiting_review` intelligence draft; `CombinedRuntime.build_combined` is
-validate → discover → design → review. Today's host does **not** enforce this
-new reviewed-world-edition gate. Daily/72-hour scheduling is untouched.
-The prior 15 offline attempts and independent 9/15, 10/15, 11/15 scores remain
-preserved, not rerun and not proof of adoption.
-
-New code reuses `Store`'s SQLite/WAL, canonical JSON and content hashes, with
-separate `contract_*` tables in a separate fixture database. It changes no
-baseline source files or live state. It is a deterministic contract prototype,
-not an agent team, model evaluation, new service or network adapter.
+The captioning demo uses a SQLite database to record an evidence gap, a
+correction and the decision to revisit an idea. Knowledge (W1) supplies
+evidence. Opportunity (W2) evaluates the candidate. The fixture's
+`synthetic:chief` marks the review of a specific edition. The native worker
+uses externally signed human decisions. [Native worker guide](TEMPORAL-NEXT.md)
 
 ## Four exact inputs
 
@@ -121,47 +105,11 @@ JSON files. The last phase reads back the saved decisions so you can check that
 the run counts stay the same. [Offline demo](OVERVIEW.md#run-the-offline-demo) ·
 [Input fixture](../examples/workload-contract.json) · [Replay code](../src/spe_runtime/workload_replay.py)
 
-## Exact remaining release limitations
+## What the fixture covers
 
-- The chief agent has not yet independently accepted this slice. No merge/push/release.
-- No authenticated Chief signer, trusted role routing or production adapter;
-  caller-provided synthetic identities are explicitly unsuitable for live use.
-- One active gap per candidate, one local resume per gap. Multiple missing
-  dependencies fail closed; orchestrating their follow-up joins, due-trigger
-  reopening and later invalidation of already evaluated candidates is not built.
-  The persisted trigger does not create a scheduler or contact a desk.
-- Only the answered edition is rebound in this slice. Registry/mandate/outcomes
-  are immutable from initial binding; expired context rejects resume. A reviewed
-  registry replacement needs an explicit future context-rebinding contract.
-- Desk routing is one deterministic logical desk; parallel research, independent
-  scouts, multi-reviewer opportunity joins, timeouts and model reasoning remain
-  proposed. The toy output rule is not a measured decision-quality improvement.
-- Funding verification structure is not a proof of spendable funds. No spend,
-  outreach, publication or program commitment is authorized by this output.
-- Production schema migration, source access, budget/timeouts, retention, live
-  identity and release/host qualification remain separate decisions. Baseline
-  schedules and their existing expiry/operating holds are preserved.
-
-The smaller alternative is the existing draft handoff plus manual gap tracking.
-This additive boundary supplies durable binding and replay protection without
-adopting extra agent calls. It does not justify deploying the wider team design.
-
-## Chief checklist coverage (not an acceptance claim)
-
-The Chief acceptance contract `livepeer-two-workloads/acceptance-v1` was read on
-card discovery. Its eight checks map as follows: four-input binding,
-Knowledge-only route, correction, partial/unknown, independent progress and
-local recovery are exercised. Incentives/authority is partial: unknown amounts
-are null, stale registry fails, named operator/tool/application rules are bound,
-and no effect is authorized; a reasoned comparison of incentive alternatives
-is not implemented. Fork/join/quiet-day team execution is **not implemented**.
-The proposed desk sets, timeout joins, correlated-source support weighting and
-quiet-day routing therefore have no pass evidence in this slice. Raw origins
-and disputes are preserved, but preservation alone is not that capability.
-
-The record layout is intentionally narrower than the full future acceptance
-record: no complete scout/challenge payloads, authenticated coverage receipts,
-mandate revocation feed or production identity registry. These remain explicit
-release/next-slice limitations for the chief agent; this boundary proof is not a claim that
-all eight wider checks pass. Existing combined_review's authenticated local
-approval gate remains unchanged as well as public_host's draft intake.
+This replay handles one active gap per candidate. A second unresolved
+dependency keeps the candidate paused. Returning the same reviewed answer
+reuses the saved decision. A revisit trigger records what would justify a
+later review. The demo uses fixed inputs and a simulated reviewer.
+For the parallel desks, scouts and owner review in an edition, see the
+[runtime overview](OVERVIEW.md#one-edition).

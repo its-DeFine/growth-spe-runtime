@@ -14,7 +14,7 @@ python3 deploy/pc2/containers/build.py "$release"
 docker image inspect "spe-runtime:$release" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
 ```
 
-For a guest without a checkout, use `build.py "$release" --archive context.tar` on the build machine. Transfer the archive through the authorized private guest route. Run the printed Docker build command inside the guest with the same commit. The archive contains only image build inputs. Install the Compose, systemd and helper files separately from the same reviewed revision.
+For a guest without a checkout, run `python3 deploy/pc2/containers/build.py "$release" --archive context.tar` from the checkout root on the build machine. Transfer the archive through the authorized private guest route. Run the printed Docker build command inside the guest with the same commit. The archive contains only image build inputs. Install the Compose, systemd and helper files separately from the same reviewed revision.
 
 Python and Temporal use digest-pinned official images. The build installs deployment dependencies from the PyPI hashes in `uv.lock` using the pinned uv image. It checks the upstream SHA-256 of the Linux Codex CLI archive and verifies the existing provider adapter's CLI options before tagging the image. The build needs outbound access to the pinned registries and package hosts. [Python image](https://hub.docker.com/_/python), [uv images](https://docs.astral.sh/uv/guides/integration/docker/), [Temporal CLI](https://github.com/temporalio/cli/releases/tag/v1.10.1), [Codex CLI](https://github.com/openai/codex/releases/tag/rust-v0.173.0).
 
@@ -32,7 +32,7 @@ install -d -m 0750 -o root -g 10001 config private trust
 
 | Guest input | Container path | Purpose |
 | --- | --- | --- |
-| `config/runtime.json` | `/var/lib/spe/runtime.json` | Owner-approved runtime settings. Mount read-only and grant UID 10001 read access. The adjacent generated `active.json` is writable and durable. |
+| `config/runtime.json` | `/var/lib/spe/runtime.json` | Owner-approved runtime settings. Mount read-only and grant UID 10001 read access. The worker writes `/var/lib/spe/active.json` on the durable `runtime/` mount. |
 | `private/context.json` | `/etc/spe/private/context.json` | Required private packet. Own it as UID 10001, mode 0400 or 0600. Only the cadence service mounts this input. |
 | `trust/` | `/etc/spe/trust/` | Public issuer keys and current revocations. Keep the owner signer on its enrolled device. |
 | `runtime/state/` | `/var/lib/spe/state/` | Private decisions, journals, reports, review access and saved cycle inputs. Keep the directory at 0700. |
@@ -88,7 +88,7 @@ docker compose exec -T temporal temporal schedule list
 
 Use the owner's approved private review route. Its bookmark is stored in `runtime/state/guest-review.url` with mode 0600. Keep this access link out of logs and chat. The guest wrapper `/usr/local/lib/spe/review-request` exchanges an unsigned request or signed response with the review container through private standard input/output. The worker waits at the owner's decision gate across client disconnects and process restarts.
 
-Temporal schedules one check each day at 17:00 UTC. The cycle cadence is anchored to its first eligible edition date. Inspect `<server.task_queue>-cadence-v1` before changing its state. In the prepared Compose environment:
+Temporal checks each day at 17:00 UTC. An edition is eligible every third day from the first edition date. Set `schedule` to `<server.task_queue>-cadence-v1` using the queue name in the private configuration. Inspect it in the prepared Compose environment before changing its state.
 
 ```sh
 docker compose exec -T temporal temporal schedule describe --schedule-id "$schedule" -o json
@@ -99,7 +99,7 @@ Use the approved operating decision to resume the schedule with `temporal schedu
 ## Stop, restore or roll back
 
 1. Use `systemctl stop spe-runtime` to quiesce the guest services. Back up the complete deployment root and its private inputs through the approved encrypted storage route. Verify restored file ownership and preserve the Temporal database with the application's ledgers, reports, inbox and state from the same stop.
-2. A guest reboot starts Docker and the systemd unit. For a release change, install the matching generic service files, select the reviewed image tag in `/etc/spe-stack/compose.env`, and start the unit. An atomic replacement of the host's `config/runtime.json` also needs `docker compose up -d --force-recreate cadence review` to remount the new inode.
+2. A guest reboot starts Docker and the systemd unit. For a release change, install the matching generic service files, select the reviewed image tag in `/etc/spe-stack/compose.env`, and start the unit. If you replace the host's `config/runtime.json` atomically while the stack is running, use `docker compose up -d --no-deps --force-recreate cadence review` in the prepared Compose environment to mount the new file.
 3. Check the image ID, the schedule's original ID, paused state, running workflow IDs and the current review. An open decision must still point to the same run and artifact. Reconcile any unresolved provider call before authorizing another. Restore a prior binary with its pinned image tag only after checking persisted-state compatibility. Preserve all later owner decisions and real usage records.
 
-For a separate rehearsal on the same guest, set a distinct Compose project name, private data root, runtime task queue and port assignments (`SPE_TEMPORAL_PORT`, `SPE_TEMPORAL_UI_PORT`, `SPE_REVIEW_PORT`); match those ports in its private config. Give the rehearsal its own Temporal database, test trust, synthetic context, state and provider directory. Leave the real deployment's ownership and history intact.
+For a separate rehearsal on the same guest, set a distinct Compose project name, private data root, runtime task queue and port assignments (`SPE_TEMPORAL_PORT`, `SPE_TEMPORAL_UI_PORT`, `SPE_REVIEW_PORT`); match those ports in its private config. Pass `--address "127.0.0.1:$SPE_TEMPORAL_PORT"` to Temporal CLI commands in the rehearsal. Use the rehearsal’s Compose project for review requests. The installed systemd unit and review wrapper select the managed stack. Give the rehearsal its own Temporal database, test trust, synthetic context, state and provider directory. Leave the real deployment's ownership and history intact.

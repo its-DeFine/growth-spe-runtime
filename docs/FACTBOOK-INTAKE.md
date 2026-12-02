@@ -6,7 +6,7 @@ Use the form to put a fact, correction or priority in the local inbox. You can r
 
 Use the private runtime setup for your fact book. Its **Knowledge admission** is a file that names the edition to read, the permitted operators and the signing policy. Its ID is the file’s SHA-256 digest. Choose a configured Knowledge admission that points to the approved edition you want to use. New corrections and priorities use the facts and goals in that edition.
 
-From the checkout, run the command below with your local values. Use the same inbox directory that the daily intake reads. Use the operator ID from the admission and the key ID from the operator’s public key registry.
+From the checkout, set `RUNTIME_CONFIG` to the private configuration that lists the selected admission. For a running cycle, this is `active.json` beside `runtime.json`. Set `OPERATOR_INBOX` to the directory that daily intake reads. If you configured `truth.inbox`, resolve its path relative to that configuration file. Use the operator ID from the admission and the key ID from the operator’s public key registry.
 
 ```sh
 uv run --frozen python -m spe_runtime.v2.factbook_form \
@@ -38,8 +38,8 @@ For a **priority**, choose **SPE**. Give each goal you want to rank a different 
 
 ## What happens in the daily cycle
 
-1. The next Knowledge admission takes a snapshot of the inbox. A run that already has its snapshot keeps its original inputs.
-2. Intake checks the signature, operator, permitted field, value and receipt expiry at the run’s intake cutoff. An accepted fact is marked **operator-stated**. The source URL or note stays in the signed statement. The form does not fetch that URL.
+1. The Knowledge worker starts with the inbox records in its admission. When the truth inbox is configured, it also takes a snapshot of that inbox and approved proposals at the first start of the workflow. A retry uses the same snapshot.
+2. Intake checks the signature, operator, permitted field, value and receipt expiry. Ordinary structured facts need a valid receipt at the intake cutoff. For a free-form truth or charter update, intake can also use the recorded time when the signed statement was verified and saved. A preview alone has no submission record. An accepted fact is marked **operator-stated**. The source URL or note stays in the signed statement. The form does not fetch that URL.
 3. The run builds a new edition for review. A correction marks the old fact as retracted in the new edition. A priority changes the order of the existing SPE goals. The previous edition keeps its history.
 
 An inbox receipt confirms the local save. Edition review is a later step. If intake reports an expired signature, check whether an earlier run accepted the statement before making a fresh preview. To select facts from a newer approved edition, restart the form with its admission.

@@ -18,7 +18,7 @@ flowchart TD
 
 ## Run the demo
 
-From this worktree, run the following command with the local Temporal development server listening on port 7233.
+From the source checkout, install the pinned dependencies with `uv sync --frozen`. The demo then runs offline with the [recorded fixture](../examples/truth-loop.fixture.json). Run it with the local Temporal development server listening on port 7233.
 
 ```sh
 scripts/demo_truth_loop.sh
@@ -48,7 +48,7 @@ Use the existing qualified runtime configuration. Add a `truth` section that ide
 }
 ```
 
-Set `SPE_TRUTH_CONFIG` to your configuration file, or use `runtime.json` in the current directory. If it lists several Knowledge admissions, set `SPE_TRUTH_ADMISSION` to the digest for the one you want. An admission identifies the inputs the worker may use.
+Pass `--config` before the subcommand or set `SPE_TRUTH_CONFIG` to your configuration file. Otherwise, when `SPE_RUNTIME_CONFIG` is set, the command uses its sibling `active.json` if present, then falls back to the named runtime file. With neither variable set it uses `runtime.json` in the current directory. If it lists several Knowledge admissions, set `SPE_TRUTH_ADMISSION` to the digest for the one you want. An admission identifies the inputs the worker may use.
 
 ```sh
 uv run spe-truth add "The owner can review the pilot on Friday." --view spe --source "Meeting note" --expires 7d
@@ -64,4 +64,4 @@ Use the ID printed by `add` or `approve` to retract a fact. Source and expiry ar
 
 Start a fresh Knowledge operation with the last approved edition and cutoffs after your changes. The worker fixes a copy of the inbox and feedback at start. A retry uses that same copy. Retraction and expiry keep the original edition available as history. Opportunity and Plan agents use the current truths in their admitted edition. [Start a qualified run](TEMPORAL-NEXT.md)
 
-The automatic score is the percentage of known checks that passed. Open `eval show` to see each check, any unknown results and the trace ID when tracing was enabled. If every check is unknown or there is no artifact, the automatic score is empty. A human score from 0 to 100 takes priority. The next run receives the most recently scored evaluation from each stage in the same task, revision, coordination group and release.
+These evaluations score the whole stage. For feedback on one role’s work, see [Phoenix grading](PHOENIX-GRADING.md). The automatic score is the percentage of known checks that passed. Open `eval show` to see each check, any unknown results and the trace ID when tracing was enabled. If every check is unknown or there is no artifact, the automatic score is empty. A human score from 0 to 100 takes priority. The next run receives the most recently scored evaluation from each stage in the same task, revision, coordination group and release.
