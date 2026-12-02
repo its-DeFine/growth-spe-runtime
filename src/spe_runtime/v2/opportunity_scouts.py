@@ -38,12 +38,25 @@ class _EditorReply(Closed):
 def _model_request(role: str, state: OpportunityState) -> dict[str, object]:
     world_digest = state["world_digest"]
     if role == SHORTLIST_NODE:
-        return {
-            "task": EDITOR_TASK,
-            "world_digest": world_digest,
-            "ideas": [idea.model_dump(mode="json") for idea in state.get("scout_ideas", ())],
-            "failures": [failure.model_dump(mode="json") for failure in state.get("failures", ())],
-        }
+        rows = [idea.model_dump(mode="json") for idea in state.get("scout_ideas", ())]
+        names = Counter(row["idea"]["id"] for row in rows)
+        request = {"task": EDITOR_TASK, "world_digest": world_digest, "ideas": rows,
+                   "failures": [failure.model_dump(mode="json") for failure in state.get("failures", ())]}
+        if any(count > 1 for count in names.values()):
+            request["selection_instruction"] = (
+                "These scouts used the same idea name for different candidate texts. In idea_ids copy only"
+                " the exact selection_id of each chosen row. Choose at most one version of each named idea."
+                " Use the same selection_id as the proposed_terms key where terms apply."
+            )
+            for row in rows:
+                name = row["idea"]["id"]
+                selection = name
+                if names[name] > 1:
+                    selection = "candidate-" + digest(row)
+                    while selection in names:  # A scout can use any display name, even a selector-shaped one.
+                        selection = "candidate-" + digest(selection)
+                row["selection_id"] = selection
+        return request
     return {
         "task": SCOUT_TASKS[role] + " Cite the supplied world digest for every idea.",
         "world_digest": world_digest,
@@ -56,7 +69,12 @@ def _model_update(
 ) -> ShortlistUpdate:
     # The call covers the whole batch, not one idea. Hash the identity so even
     # a maximum-length run ID, or one with spaces, fits the port contract.
-    call_id = "s13a:" + digest([context.run_id, role, "opportunity", 1])
+    request = _model_request(role, state)
+    identity = [context.run_id, role, "opportunity", 1]
+    if "selection_instruction" in request:
+        # A clarified request must never reuse an ambiguous paid reply from the provider ledger.
+        identity.append(digest(request))
+    call_id = "s13a:" + digest(identity)
     span = (
         tracer.start_as_current_span(
             f"spe.opportunity.{role}", record_exception=False, set_status_on_exception=False
@@ -65,14 +83,15 @@ def _model_update(
         else nullcontext()
     )
     with span:
-        reply = model_port.call(role, _model_request(role, state), call_id=call_id, slot="primary")
+        reply = model_port.call(role, request, call_id=call_id, slot="primary")
     update: ShortlistUpdate = {"usage": (reply.usage,)}
     try:
         raw = json.dumps(reply.output)
         if role == SHORTLIST_NODE:
             editor = _EditorReply.model_validate_json(raw)
             selected = editor.idea_ids
-            candidates = {idea.idea.id: idea for idea in state.get("scout_ideas", ())}
+            candidates = {row.get("selection_id", idea.idea.id): idea for row, idea in
+                          zip(request["ideas"], state.get("scout_ideas", ()), strict=True)}
             if not set(selected) <= candidates.keys() or not editor.proposed_terms.keys() <= set(selected):
                 update["failures"] = (
                     _failure(role, FailureRoute.PIN_MISMATCH, "invalid shortlist selection"),
@@ -80,7 +99,8 @@ def _model_update(
             else:
                 update["shortlist"] = tuple(candidates[idea_id] for idea_id in selected)
                 if editor.proposed_terms:
-                    update["proposed_terms"] = editor.proposed_terms
+                    update["proposed_terms"] = {candidates[key].idea.id: terms
+                                                for key, terms in editor.proposed_terms.items()}
         else:
             update["scout_ideas"] = _ScoutReply.model_validate_json(raw).ideas
     except (TypeError, ValueError):
@@ -143,7 +163,7 @@ def bind_scout_node(
             if (
                 not set(shortlist) <= set(candidates)
                 or len(selected_ids) != len(shortlist)
-                or any(candidate_counts[idea_id] != 1 for idea_id in selected_ids)
+                or (node is not None and any(candidate_counts[idea_id] != 1 for idea_id in selected_ids))
             ):
                 shortlist = ()
                 failures += (_failure(name, FailureRoute.PIN_MISMATCH, "invalid shortlist selection"),)

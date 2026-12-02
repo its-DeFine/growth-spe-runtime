@@ -226,3 +226,53 @@ def test_selected_research_becomes_a_reviewable_no_spend_test(knowledge_review, 
     assert runtime.content.get(update["artifact"].pin, type(draft)) == draft
     with pytest.raises(ValueError, match="approved body"):
         plan(runtime.content, admitted, {**state, "gaps": (gap.model_copy(update={"knowledge_request": "Altered"}),)}, {})
+
+
+def test_editor_can_select_the_exact_variant_when_scouts_reuse_a_name_and_pin(knowledge_review, monkeypatch):
+    from spe_runtime.v2.interfaces import ScoutIdea
+    from spe_runtime.v2.opportunity_scouts import bind_scout_node
+
+    runtime, manifest, record = knowledge_review
+    packet = research()
+    admitted = opportunity(runtime.content, manifest, record(packet), {})
+    state = admitted.state()
+    ctx = ActivityContext(admitted.context, "editor-fixture", "fixture-run", "editor")
+    lead = packet.rows[0].id
+    shared = {"idea": {"id": "clip-fit", "version": "1", "sha256": lead}, "world_digest": state["world_digest"],
+              "evidence": [], "research_test": {"lead_id": lead, "hypothesis": "Can a builder deliver the clip?",
+              "missing_evidence": "A documented match.", "free_test": "Compare the sources.", "stop_rule": "Stop at four."}}
+    variants = [ScoutIdea.model_validate_json(json.dumps({**shared, "research_test": {**shared["research_test"],
+                "missing_evidence": gap}})) for gap in ["A documented buyer request.", "A matching output format."]]
+    other = variants[1].model_copy(update={"idea": variants[1].idea.model_copy(update={"id": "unique-name"})})
+    state["scout_ideas"] = (*variants, other)
+    observed = {}
+    role = "synthesis_editor"
+
+    def run(label, choose):
+        def invoke(call, route, prompt):
+            request = json.loads(prompt.split("\n", 1)[1])
+            observed[label] = call.call_id, request
+            return ModelReply(output={"idea_ids": choose(request["ideas"])}, usage=usage_for(call, route, (15, 2)))
+
+        monkeypatch.setattr(runtime.ledger.adapter, "invoke_route", invoke)
+        port = LivePrompts(runtime.ledger.scoped("test-" + label), admitted, runtime.content)
+        return bind_scout_node(role, port)(state, ctx)
+
+    historical = "s13a:" + digest([admitted.context.run_id, role, "opportunity", 1])
+    ambiguous = run("bare", lambda _: ["clip-fit"])
+    assert not ambiguous["shortlist"] and ambiguous["failures"][0].route == "pin_mismatch"
+    explicit = run("exact", lambda rows: [rows[1].get("selection_id", "clip-fit")])
+    assert explicit["shortlist"] == (variants[1],) and not explicit.get("failures"), "select the exact second body"
+    call_id, request = observed["exact"]
+    options = [row["selection_id"] for row in request["ideas"]]
+    assert len(set(options)) == 3 and "clip-fit" not in options and options[2] == "unique-name"
+    assert call_id == observed["bare"][0] != historical
+    for label, selection in (("unknown", ["outside"]), ("same", [options[0], options[0]]),
+                             ("two-variants", options[:2])):
+        refusal = run(label, lambda _, selection=selection: selection)
+        assert not refusal["shortlist"] and refusal["failures"][0].route == "pin_mismatch"
+
+    state["scout_ideas"] = (variants[0], other)
+    simple = run("legacy", lambda _: ["clip-fit"])
+    assert simple["shortlist"] == (variants[0],) and observed["legacy"][0] == historical
+    assert all("selection_id" not in row for row in observed["legacy"][1]["ideas"])
