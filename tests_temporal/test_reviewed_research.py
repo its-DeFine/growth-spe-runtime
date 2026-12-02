@@ -37,10 +37,11 @@ from spe_runtime.v2.routes import FINAL_REVIEW_TARGETS, ReviewerOutcome
 
 
 @pytest.fixture
-def knowledge_gate(tmp_path, authority):  # noqa: F811
+def knowledge_gate(tmp_path, authority, request):  # noqa: F811
     now, signer, registry = authority
     state = private_dir(tmp_path / "state")
-    manifest = knowledge(state, "research-cycle", [snapshot("releases", now)], ())
+    feeds = getattr(request, "param", ("releases",))
+    manifest = knowledge(state, "research-cycle", [snapshot(feed, now) for feed in feeds], ())
     config = json.loads((CLONE / "deploy/local-live/runtime.json").read_bytes())
     config.pop("truth", None)
     config["trust"] = {"audience": "test-audience", "registry": registry.name, "revocations": "revocations.json"}
@@ -94,11 +95,8 @@ def knowledge_review(knowledge_gate):
     return runtime, manifest, record
 
 
-def test_world_research_form_carries_only_selected_articles_to_opportunity(knowledge_gate, monkeypatch):
-    from test_artifact_click import serve
-
-    from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
-    from spe_runtime.v2.interfaces import ProposedFact
+@pytest.fixture
+def knowledge_form(knowledge_gate):
     from spe_runtime.v2.review_form import PendingReview
 
     runtime, manifest, state, pending, issue = knowledge_gate
@@ -111,6 +109,58 @@ def test_world_research_form_carries_only_selected_articles_to_opportunity(knowl
         issue(decision, candidate, output)
 
     form.record = fixture_record
+    return form
+
+
+@pytest.mark.parametrize("knowledge_gate", [()], indirect=True)
+@pytest.mark.parametrize(("with_articles", "desk_votes", "expected"), [
+    (True, ["pending"] * 8, "7 of 7 new world sources and 0 of 8 earlier desk proposals (8 pending)."),
+    (False, ["yes"] * 2 + ["no"] * 3 + ["pending"] * 3, "2 of 8 desk proposals (3 declined, 3 pending)."),
+], ids=["seven-new-sources", "desk-only"])
+def test_knowledge_receipt_counts_submitted_research_without_source_facts(knowledge_form, with_articles, desk_votes,
+                                                                         expected):
+    from test_artifact_click import serve
+
+    form = knowledge_form
+    cycle = form.admission.cycle_id
+    proposals = [{"statement": f"Desk claim {n}.", "source": f"https://example.org/desk/{n}"} for n in range(8)]
+    (form.runtime.state / "claim-review-desk-results.json").write_text(json.dumps({
+        "cycle": cycle, "desk_results": [{"desk": "livepeer", "fact_ids": [], "proposals": proposals,
+            "coverage": {"scope": "fixture", "status": "partial", "missing": []}}]}))
+    articles = [{"category": "Research papers", "title": f"Article {n}", "url": f"https://example.org/world/{n}",
+                 "date": "2026-12-01", "claim": f"World claim {n}.", "relevance": "Research.", "limitation": "Sample."}
+                for n in range(7)]
+    if with_articles:
+        path = private_dir(form.runtime.state / "world-research") / f"{cycle}.json"
+        path.write_text(json.dumps({"cycle": cycle, "scope": form.review_scope, "items": articles}))
+    with serve(form) as client:
+        html = client.get("").raise_for_status().text
+        new, earlier = html.split("<details><summary>Earlier Knowledge items") if with_articles else ("", html)
+        assert not form.items
+        data = {"action": "advance", "draft": form.subject.sha256,
+                "research-digest": re.search(r'name="research-digest" value="([0-9a-f]+)"', html)[1]}
+        for section, votes in ((new, ["yes"] * (7 if with_articles else 0)), (earlier, desk_votes)):
+            ids = re.findall(r'<select name="desk-([0-9a-f]+)"', section)
+            for key, vote in zip(ids, votes, strict=True):
+                data.update({f"desk-{key}": vote, f"desk-note-{key}": ""})
+        receipt = client.post("submit", data=data).raise_for_status().text
+    assert "For Opportunity, you selected " + expected in receipt
+    assert "0 of 0" not in receipt
+    signed = form.runtime.content.get(form.state["edition_decision"].artifact.review, SignedReviewReceipt)
+    ballot = form.runtime.content.get(signed.receipt.candidate, ItemReview)
+    assert all(data[f"desk-{r.id}"] == {True: "yes", False: "no", None: "pending"}[r.selected]
+               for r in ballot.research.rows)
+    assert len(ballot.research.rows) == (15 if with_articles else 8)
+
+
+def test_world_research_form_carries_only_selected_articles_to_opportunity(knowledge_gate, knowledge_form, monkeypatch):
+    from test_artifact_click import serve
+
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
+    from spe_runtime.v2.interfaces import ProposedFact
+
+    form = knowledge_form
+    runtime, manifest, state, _, _ = knowledge_gate
     rows = [{"category": category, "title": f"Article {n}", "url": f"https://example.org/report/{n}",
              "date": "2026-12-01", "claim": f"Measured observation {n}.", "relevance": f"Research use {n}.",
              "limitation": f"Evidence limit {n}."}
@@ -160,7 +210,10 @@ def test_world_research_form_carries_only_selected_articles_to_opportunity(knowl
         revised = client.get("").raise_for_status().text
         assert rows[0]["limitation"] in revised and snapshot(revised) != data["research-digest"]
         data["research-digest"] = snapshot(revised)
-        assert "Decision recorded" in client.post("submit", data=data).raise_for_status().text
+        receipt = client.post("submit", data=data).raise_for_status().text
+        assert "Decision recorded" in receipt
+        assert ("For Opportunity, you selected 1 of 3 new world sources (1 declined, 1 pending) and "
+                "0 of 1 earlier desk proposal (1 declined). You accepted 0 of 1 source fact (1 pending).") in receipt
 
     admitted = opportunity(runtime.content, manifest, state, {})
     receipt = runtime.content.get(admitted.bundle.world.review, SignedReviewReceipt)

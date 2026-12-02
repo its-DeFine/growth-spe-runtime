@@ -171,6 +171,19 @@ class PendingReview:
         decision, output, _, _ = selection(content, self.admission, self.state, ballot)
         candidate = content.put(REVIEW_PIN, ballot)
         await self.record(decision, candidate, output)
+        if self.artifact_click and self.admission.kind == "knowledge":
+            sentences = []
+            if ballot.research:
+                # read_research binds a headline only to a new world source.
+                sources = [row for row in ballot.research.rows if row.headline is not None]
+                proposals = [row for row in ballot.research.rows if row.headline is None]
+                proposal_noun = "earlier desk proposal" if sources else "desk proposal"
+                groups = [choice_count(rows, noun) for rows, noun in
+                          ((sources, "new world source"), (proposals, proposal_noun)) if rows]
+                sentences.append("For Opportunity, you selected " + " and ".join(groups) + ".")
+            if ballot.choices:
+                sentences.append("You accepted " + choice_count(ballot.choices.values(), "source fact") + ".")
+            return " ".join(sentences) or "Knowledge review complete."
         kept = sum(c.selected is True for c in choices.values())
         pending = sum(c.selected is None for c in choices.values())
         message = f"Recorded {decision}. Kept {kept} of {len(choices)} items. {pending} pending."
@@ -216,6 +229,17 @@ class PendingReview:
                 await deliver_review(handle, gate, decision, signed.model_dump_json(by_alias=True))
             await confirm_result(handle, self.admission.kind, signed.receipt_id, output, decision)
             self.done = True
+
+
+def choice_count(rows, noun):
+    votes = [row.selected for row in rows]
+    count = f"{votes.count(True)} of {len(votes)} {noun}{'s' if len(votes) != 1 else ''}"
+    details = []
+    if declined := votes.count(False):
+        details.append(f"{declined} declined")
+    if pending := votes.count(None):
+        details.append(f"{pending} pending")
+    return count + (f" ({', '.join(details)})" if details else "")
 
 
 def claim_text(book, item):
