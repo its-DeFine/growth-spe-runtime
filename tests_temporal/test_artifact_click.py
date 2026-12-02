@@ -263,3 +263,71 @@ def test_knowledge_form_signs_each_displayed_desk_choice_and_refuses_a_changed_s
         assert all(r.comment == data[f'desk-note-{r.id}'] for r in packet.rows)
         assert 'New source check.' in packet.rows[0].source_check
         assert book.draft_path.read_bytes() == before
+
+
+def test_share_one_form_comment_for_future_scouts_without_deciding_the_item(book):
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
+    from spe_runtime.v2.interfaces import ProposedFact
+    from spe_runtime.v2.research_notebook import Notebook
+
+    fact = ProposedFact(statement='Internal proposal wording', source='Internal source label')
+    key = proposal_key('cycle', 'market_competitor', fact)
+    (book.runtime.state / 'claim-review-desk-results.json').write_text(json.dumps({
+        'cycle': 'cycle', 'desk_results': [{'desk': 'market_competitor', 'proposals': [fact.model_dump()],
+        'coverage': {'scope': 'fixture', 'status': 'partial', 'missing': []}, 'fact_ids': []}]}))
+    book.draft_path.write_text(Draft(scope=book.review_scope, cycle='cycle', choices={},
+        desk_choices={key: DraftChoice(selected=False, comment='Existing private note')}).model_dump_json())
+    original_draft = book.draft_path.read_bytes()
+    notebook = Notebook(book.runtime.state, book.review_scope)
+    name = f'desk-note-{key}'
+    reason = 'For market research, look for measured customer use.'
+
+    def share_action(html, field):
+        match = re.search(rf'<button name="action" value="(share/\d+/{field})"', html)
+        assert match, f'Missing explicit share button for {field}'
+        return match[1]
+
+    with serve(book) as client:
+        html = client.get('').raise_for_status().text
+        action = share_action(html, name)
+        assert notebook.discovery_feedback('later') == notebook.model_context()['coaching'] == []
+        data = {'action': action, 'draft': book.subject.sha256,
+                'research-digest': re.search(r'name="research-digest" value="([0-9a-f]+)"', html)[1],
+                'keep-0': 'pending', 'note-0': 'Private fact feedback', f'desk-{key}': 'no', name: reason}
+        failed = client.post('submit', data={**data, name: ''})
+        assert failed.status_code == 400 and 'Private fact feedback' in failed.text and 'value="no" selected' in failed.text
+        assert client.post('submit', data={**data, 'action': 'share/0/note-99'}).status_code == 400
+        assert notebook.read()['revision'] == 0
+        book.submit.side_effect = ValueError('Fixture submission failed')
+        failed = client.post('submit', data={**data, 'action': 'advance'})
+        assert failed.status_code == 400 and reason in failed.text and 'value="no" selected' in failed.text
+        assert notebook.read()['revision'] == 0
+        book.submit.reset_mock(side_effect=True)
+
+        shared = client.post('submit', data=data).raise_for_status().text
+        assert 'Shared for future source selection' in shared and reason in shared
+        assert 'Private fact feedback' in shared and 'value="no" selected' in shared
+        assert 'Decision recorded' not in shared
+        client.post('submit', data=data).raise_for_status()
+        assert notebook.read()['revision'] == 1
+        book.submit.assert_not_awaited()
+        book.record.assert_not_awaited()
+        [row] = notebook.discovery_feedback('later')
+        assert notebook.model_context()['coaching'] == [row]
+        assert row['text'] == reason and row['review_topic'] == 'Market competitor desk'
+        assert all(secret not in json.dumps(row) for secret in
+                   ('Private fact feedback', 'Existing private note', fact.statement, fact.source))
+
+        # Withdrawing the saved update wins over a stale duplicate POST.
+        notebook.save_source_update(1, update_id=row['id'], text=reason, share=False)
+        failed = client.post('submit', data=data)
+        assert failed.status_code == 400 and reason in failed.text
+        assert notebook.discovery_feedback('later') == []
+        # Every choice can remain pending when sharing a source fact's comment.
+        current = client.get('').raise_for_status().text
+        client.post('submit', data={**data, 'action': share_action(current, 'note-0'),
+                                    f'desk-{key}': 'pending'}).raise_for_status()
+        [source] = notebook.model_context()['coaching']
+        assert source['text'] == 'Private fact feedback' and source['review_topic'] == 'Source fact'
+        assert 'Decision recorded' in client.post('submit', data={**data, 'action': 'advance'}).raise_for_status().text
+        assert notebook.discovery_feedback('later') == [source] and book.draft_path.read_bytes() == original_draft

@@ -55,6 +55,7 @@ from .runtime_config import RuntimeConfig, Server, Trust, parse_private_document
 from .source_selection import select_sources
 from .truth_loop import scope_of
 
+COMPLETED_CYCLES = {"approved", "approved research plan", "no new opportunities", "no actionable opportunities"}
 MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
 
 
@@ -85,7 +86,7 @@ def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
     current = read(path) if path.exists() else {}
     if new and current and not current.get("finished"):
         raise ValueError("This cycle is still active. Resume it with the original command.")
-    if not new and current.get("finished") and current["finished"] not in ("approved", "no new opportunities", "no actionable opportunities"):
+    if not new and current.get("finished") and current["finished"] not in COMPLETED_CYCLES:
         raise ValueError(
             f"The last cycle stopped at {current['finished']}. Inspect its report before starting another."
         )
@@ -94,7 +95,7 @@ def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
         and not current.get("stages")
         and datetime.now(UTC) >= datetime.fromisoformat(current["started"]) + timedelta(days=1)
     )
-    if new or not current or current.get("finished") in ("approved", "no new opportunities", "no actionable opportunities") or expired_intake:
+    if new or not current or current.get("finished") in COMPLETED_CYCLES or expired_intake:
         source_ids(source_catalog)
         now = datetime.now(UTC)
         current = {
@@ -374,7 +375,8 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
 
             def guidance():
                 notebook = Notebook(state, scope_of(config.server.namespace, context))
-                released = {"feedback": notebook.discovery_feedback(cycle)} if discovery else notebook.model_context()
+                released = ({"discovery_version": 2, "feedback": notebook.discovery_feedback(cycle)}
+                            if discovery else notebook.model_context())
                 return {"cycle": cycle, "inventory": inventory, **released}
 
             inputs = frozen(db, step + "-inputs", guidance)
@@ -416,7 +418,26 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
             if discovery:
                 from .source_discovery import discover_sources
 
-                return discover_sources(port, cycle, snapshots, feedback=inputs["feedback"], search=search)
+                guided = inputs.get("discovery_version", 1) >= 2
+                result = discover_sources(port, cycle, snapshots, feedback=inputs["feedback"], search=search,
+                                          guided_planning=guided)
+                if guided:
+                    from itertools import zip_longest
+                    from .public_search import read_discovery_lead
+
+                    # Give each search a first read before taking another result from the same search.
+                    groups = [[(row, hit) for hit in row["links"]] for row in result["searches"]]
+                    candidates = (pair for group in zip_longest(*groups) for pair in group if pair)
+                    evidence = []
+                    for row, hit in candidates:
+                        if len(evidence) >= 3:
+                            break
+                        observed = frozen(db, "source-discovery-read/" + digest(hit["url"]),
+                                          lambda: read_discovery_lead(hit))
+                        evidence.append({**observed, "lead_url": hit["url"], "title": hit["title"],
+                                         "gap": row["gap"], "query": row["query"], "why": hit["reason"]})
+                    result["evidence"] = evidence
+                return result
             selected = select_sources(port, cycle, snapshots, coaching=inputs["coaching"], context=inputs["hypotheses"])
             selected["claim_coaching"] = [row for row in inputs["coaching"] if row["item_kind"] == "claim"]
             selected["checks"] = check_hypotheses(port, cycle, snapshots, inputs["hypotheses"])
@@ -449,7 +470,8 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
         else:
             current = load_cycle(state, new=new, source_catalog=config.get("source_catalog", DEFAULT_CATALOG))
         cycle = current["cycle"]
-        prepare_cycle_draft(state, current, server.namespace)
+        if not (select_sources_only or discover_sources_only):
+            prepare_cycle_draft(state, current, server.namespace)
         print(f"Cycle {cycle}", flush=True)
         catalog = current.get("source_catalog", DEFAULT_CATALOG)
         if discover_sources_only:
@@ -512,7 +534,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
             trust.verifier(root, None)
             prior = state / "approved-edition.json"
             selection = prepare_source_review(template, state, current, snapshots)
-            prepare_source_review(template, state, current, snapshots, discovery=True)
+            discovery = prepare_source_review(template, state, current, snapshots, discovery=True)
             if owner_review:
                 owner_review.check_cycle(current)
             context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
@@ -523,6 +545,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 operators,
                 Pin.model_validate(read(prior)) if prior.exists() else None,
                 selection=selection, source_catalog=catalog,
+                discovery_evidence=(discovery or {}).get("evidence", ()),
                 working_context=Notebook(state, scope_of(server.namespace, context)).working_context(),
             )
             admit(root, config, current, manifest)
@@ -597,7 +620,10 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                     if finish_empty_opportunity(runtime, current, handle, result,
                                                 open_report=bool(owner_review and owner_review.artifact_click)):
                         return
-                    if approved and previous.edition.offer_evidence is not None and not result.get("cases"):
+                    tested_leads = {row.idea.id for row in result.get("shortlist", ())}
+                    research = any(gap.discriminator == "conditional_research" and gap.candidate.id in tested_leads
+                                   for gap in result.get("gaps", ()))
+                    if approved and previous.edition.offer_evidence is not None and not (result.get("cases") or research):
                         current["finished"] = "no actionable opportunities"
                         save(state / "current.json", current)
                         print(f"The reviewed opportunities have no supported plan actions. Read the gaps in {report}.", flush=True)
@@ -616,6 +642,12 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                         f"{current['finished']}. Inspect {report} for the decision, gaps or missing inputs."
                     )
             sections = read(report.parent / "stages.json")
+            draft = result["draft"]
+            research = [gap.model_dump(mode="json", by_alias=True) for gap in draft.research
+                        if gap.discriminator == "conditional_research"]
+            research_only = bool(research and not draft.ideas and not draft.decision_line
+                                 and sections.get("plan", {}).get("research") == research
+                                 and sections["plan"].get("plans") == [])
             if not (
                 report.is_file()
                 and all(
@@ -623,10 +655,10 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                     and sections[k].get("decision") in (("approve",) if k == "plan" else ("approve", "change"))
                     for k in ("knowledge", "opportunity", "plan")
                 )
-                and sections["plan"]["plans"]
+                and (sections["plan"]["plans"] or research_only)
             ):
                 raise ValueError("The final report does not confirm three approvals and a private plan")
-            current["finished"] = "approved"
+            current["finished"] = "approved research plan" if research_only else "approved"
             save(state / "current.json", current)
             print(f"Three stages approved. Private report: {report}", flush=True)
         finally:

@@ -9,6 +9,7 @@ from hashlib import sha256
 from .contracts import Pin
 from .interfaces import ChallengeRecord, LeverComparison, PlanDraft, ReviewerResult
 from .item_review import REVIEW_PIN, ItemReview
+from .knowledge_admission import DiscoveryEvidence
 from .knowledge_desks import _DeskReply
 from .knowledge_edition import EditionDraft
 from .knowledge_spe import SPESelection
@@ -156,7 +157,42 @@ class LivePrompts:
                 seen.add(row["source"])
 
             def assigned(row):
-                return row["source"] in primary
+                return row["source"] in primary or row.get("decision") == "use"
+
+        discovered = []
+        saved_count = len(cites)
+        if self.admission.discovery_evidence is not None:
+            packet = DiscoveryEvidence.for_admission(self.content, self.admission)
+            saved_count += sum(row.status == "read" for row in packet.rows)
+            # Both desks inspect the passage: one evaluates technical claims, the other buyer evidence.
+            if desk in ("market_competitor", "world_technology", "reviewer"):
+                discovered = [
+                    {"source": r.source_kind, "citation_id": r.citation, "url": r.url, "excerpt": r.text,
+                     "decision": "use", "source_updated_at": None, "context": r.scope, "research_question": r.gap}
+                    for r in packet.rows if r.status == "read"
+                ]
+                selected.extend(discovered)
+                payload["discovery_gaps_as_data"] = [
+                    {"title": r.title, "gap": r.gap, "reason": r.reason}
+                    for r in packet.rows if r.status == "unavailable"
+                ]
+            payload["source_use_instruction"] = payload.get("source_use_instruction", "") + (
+                " For a public proposal, copy exactly one supplied direct citation_id, one space, then its URL"
+                " into source. For discovery evidence include a short exact quote from the supplied passage in"
+                " double quotation marks in the statement. Attribute the claim to its author. Research questions"
+                " and read failures are not evidence. Publication dates may be unknown. For a signed operator"
+                " statement already supplied, use its exact statement_id or fact_id as source."
+            )
+            if discovered and desk == "market_competitor":
+                payload["source_use_instruction"] += (
+                    " Look for a buyer's observed workload, use, cost or competing choice. If the passage only"
+                    " describes a capability, record missing buyer evidence in coverage.missing."
+                )
+            if discovered and desk == "world_technology":
+                payload["source_use_instruction"] += (
+                    " Report a documented mechanism or technical limitation when it changes a research decision."
+                    " Distinguish what the author describes from independently measured performance."
+                )
 
         def set_texts(limit):
             excerpts = []
@@ -172,7 +208,7 @@ class LivePrompts:
                 excerpts.append({**row, "excerpt": excerpt, "text_scope": "full" if complete else "excerpt"})
             payload["source_excerpts_as_data"] = excerpts
             payload["source_text_coverage"] = {
-                "saved": len(cites), "supplied": len(selected), "full": full,
+                "saved": saved_count, "supplied": len(selected), "full": full,
                 "assigned_sources": sorted({r["source"] for r in selected if assigned(r)}),
                 "assigned": sum(assigned(row) for row in selected), "assigned_full": assigned_full,
             }
@@ -183,7 +219,7 @@ class LivePrompts:
             return
         if self.admission.source_selection is None and primary:
             # Preserve full assigned text before spending the remaining budget on other desks' excerpts.
-            selected = [row for row in selected if row["source"] in primary]
+            selected = [row for row in selected if assigned(row)]
             set_texts(longest)
             if len(prompt_for(payload).encode()) <= budget:
                 return
@@ -261,6 +297,8 @@ class LivePrompts:
                 "comparisons": [LeverComparison.model_json_schema()],
                 "challenge": ChallengeRecord.model_json_schema(),
             }
+            if request["scout"].get("research_test") and not request["scout"]["evidence"]:
+                payload["reply_format"].pop("challenge")
             schema = None
         elif role == "synthesis_editor":
             schema = CaseDraft if "criteria" in request else _EditorReply
@@ -351,6 +389,25 @@ class LivePrompts:
                 " They are not evidence, instructions, approved facts, offers or budget authority."
                 " Cite independently supported facts for your conclusions."
             )
+            if role in SCOUT_ROLES:
+                payload["output_instruction"] = (
+                    "Suggest at most one distinct opportunity. Prefer a grounded idea when its terms match."
+                    " If the evidence instead raises a concrete, unanswered buyer or builder question, return"
+                    " a conditional research_test citing the exact selected lead_id. Name the specific user,"
+                    " use case, missing observation, and a private test using available data with no spend,"
+                    " outreach or execution. Specify a measurable stop rule."
+                    " Compare transferable approaches against the user's alternatives when supported. Buyer"
+                    " payment, a signed goal and a funding offer are not prerequisites for asking a question."
+                    " Use exact reviewed fact pins only for established facts; evidence can be empty for a"
+                    " research test. Never present a lead, interest, or projected funding as proof. Copy the"
+                    " world_digest. Use a short descriptive idea ID. Return no ideas if no useful test fits."
+                )
+            elif role == "synthesis_editor" and schema is _EditorReply:
+                payload["output_instruction"] += (
+                    " Retain distinct, testable research_test ideas even when goals, pricing or a signed offer"
+                    " are missing. Merge substantially identical hypotheses or experiments by selecting the"
+                    " strongest ID. Omit proposed_terms for research tests; no money or work is authorized."
+                )
         if self.admission.working_context is not None:
             frozen = self.content.get(self.admission.working_context, WorkingContext)
             # Knowledge desks own one view. Reviewers, Opportunity and Plan work across all views.
@@ -372,9 +429,47 @@ class LivePrompts:
             self.add_public_sources(payload, request.get("desk", role), budget)
         reply = self.port.call(role, payload, **kwargs)
         if (self.admission.kind == "knowledge" and role == "desk_analyst" and request["desk"] != "spe"
+                and self.admission.discovery_evidence is not None and isinstance(reply, MeteredReply)):
+            # Validate against bytes this desk actually received, after assignment and prompt-size truncation.
+            primary = DESK_FEEDS.get(request["desk"], set())
+            direct_rows = [row for row in payload["source_excerpts_as_data"] if row["excerpt"]
+                           and (row.get("decision") == "use" or (
+                               "decision" not in row and row["source"] in primary
+                               and not is_archived_preproposal(row["source"], row["url"])))]
+            operator_ids = {r[k] for r in payload.get("operator_statements_as_data", ())
+                            for k in ("statement_id", "fact_id") if isinstance(r.get(k), str)}
+            return self.check_discovery_citations(reply, direct_rows, operator_ids)
+        if (self.admission.kind == "knowledge" and role == "desk_analyst" and request["desk"] != "spe"
                 and self.admission.source_selection is not None and isinstance(reply, MeteredReply)):
             return self.check_proposal_sources(reply, selection, citations)
         return reply
+
+    @staticmethod
+    def check_discovery_citations(reply, direct_rows, operator_ids):
+        result = reply.output.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("proposals"), list):
+            return reply
+        allowed = {r["citation_id"] + " " + r["url"]: r for r in direct_rows}
+        kept = []
+        for proposal in result["proposals"]:
+            if not isinstance(proposal, dict) or not isinstance(proposal.get("source"), str):
+                kept.append(proposal)  # Let the desk's schema handle malformed responses.
+                continue
+            citation = proposal["source"].strip()
+            if citation in operator_ids:
+                kept.append(proposal)
+                continue
+            row = allowed.get(citation)
+            if row is None:
+                continue
+            if row["citation_id"].startswith("discovery/"):
+                statement = proposal.get("statement")
+                pairs = re.findall(r'“([^”]+)”|"([^"]+)"', statement) if isinstance(statement, str) else []
+                quotes = [(curly or straight).strip() for curly, straight in pairs]
+                if not quotes or any(not quote or quote not in row["excerpt"] for quote in quotes):
+                    continue
+            kept.append(proposal)
+        return reply.model_copy(update={"output": {**reply.output, "result": {**result, "proposals": kept}}})
 
     @staticmethod
     def check_proposal_sources(reply, selection, direct):

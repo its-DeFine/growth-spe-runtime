@@ -63,7 +63,9 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs))
     settings = json.loads((ROOT / "deploy/local-live/runtime.json").read_bytes())
     config = tmp_path / "runtime.json"
-    config.write_text(json.dumps(settings))
+    assert settings["source_catalog"] == ECOSYSTEM_CATALOG
+    # Exercise a narrow enrollment explicitly. Existing cycles retain its frozen set of feeds.
+    config.write_text(json.dumps({**settings, "source_catalog": DEFAULT_CATALOG}))
     state = tmp_path / settings["state_dir"]
     asyncio.run(run_cycle(config, collect_only=True))
     current = json.loads((state / "current.json").read_bytes())

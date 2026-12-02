@@ -24,7 +24,7 @@ RATINGS = {"source": SOURCE_RATINGS, "claim": CLAIM_RATINGS, **DISCOVERY_RATINGS
 RATE_TITLES = {"source": "Rate this source choice", "claim": "Rate claim relevance",
                "search": "Rate the search strategy", "link": "Rate this link"}
 SEARCH_ENGINES = {"hn": "Hacker News · community links", "github": "GitHub · public repositories",
-                  "crossref": "Crossref · research literature"}
+                  "crossref": "Crossref · research literature", "ted": "TED · European public procurement notices"}
 MODES = {"local": "Private note", "context": "Shared with SPE", "hypothesis": "Shared for source checks",
          "premise": "Awaiting your signature"}
 NOTE_STATES = {"local": "Private", "context": "Shared with SPE", "hypothesis": "Shared for source checks", "premise": "Awaiting signature",
@@ -203,6 +203,12 @@ class ResearchReview:
         heading = '<section id="discovery"><h2>🧭 Discovery</h2>'
         if self.discovery is None:
             return heading + '<p>No completed discovery report for this cycle.</p></section>'
+        for row in self.discovery.get("avenue_coverage", ()):
+            heading += (f'<p><strong>{escape(row["avenue"])}</strong> · {row["searches"]} searches, '
+                        f'{row["returned"]} results, {row["shortlisted"]} shortlisted.</p>')
+        if reads := self.discovery.get("evidence"):
+            read_count = sum(row["status"] == "read" for row in reads)
+            heading += f'<p>Source passages retrieved: {read_count} of {len(reads)} selected links checked.</p>'
         if not self.discovery["searches"]:
             return heading + '<p>Planning completed. No new searches were selected for this cycle.</p></section>'
         parts = [heading, ('<p>Review where the analyst searched and which links were worth following. '
@@ -295,6 +301,8 @@ class ResearchReview:
                  self.editor_form("source-updates")]
         for ident, item in self.saved.get("source_updates", {}).items():
             status = "Shared for future research" if item["share"] else "Private"
+            if item.get("review_topic"):
+                status += f' · {escape(item["review_topic"])} feedback'
             parts.append(f'<article><strong>{status}</strong><pre class="note-text">{escape(item["text"])}</pre>'
                          '<details><summary>Edit source update or change sharing</summary>'
                          + self.editor_form("source-updates", ident, item["text"]) + '</details></article>')

@@ -414,6 +414,7 @@ class Gap(Closed):
     edition: Pin
     affected_claim: Pin
     discriminator: ID
+    research_lead_id: Hash | None = Field(default=None, exclude_if=is_none)
     requested_scope: ID
     knowledge_request: ID
     assigned_desks: list[ID] = Field(min_length=1)
@@ -426,6 +427,8 @@ class Gap(Closed):
 
     @model_validator(mode="after")
     def _rules(self) -> Gap:
+        if (self.discriminator == "conditional_research") != (self.research_lead_id is not None):
+            raise ValueError("A conditional research gap must name its selected lead")
         if self.status == "resolved" and (self.answer is None or self.review is None):
             raise ValueError("a resolved gap has a reviewed answer")
         if self.status == "review_pending" and self.answer is None:

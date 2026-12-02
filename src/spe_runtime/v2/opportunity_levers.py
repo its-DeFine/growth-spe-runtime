@@ -55,9 +55,14 @@ _COMPARISONS = TypeAdapter(tuple[LeverComparison, ...])
 
 
 def challenger_request(scout: ScoutIdea, rules: DatedRules) -> dict[str, Any]:
+    task = ("Compare all four levers using the dated rules and pinned evidence. Also return challenge: "
+            "the strongest counter_reason, evidence pins, response and outcome for this idea_id.")
+    if scout.research_test and not scout.evidence:
+        task = ("This is a conditional research question with no verified fact pins. Compare the four levers "
+                "under the dated rules; use unknown and empty evidence where unsupported. Omit challenge "
+                "because there is no verified fact pin for a counterclaim.")
     return {
-        "task": "Compare all four levers using the dated rules and pinned evidence. Also return challenge: "
-        "the strongest counter_reason, evidence pins, response and outcome for this idea_id.",
+        "task": task,
         "scout": scout.model_dump(mode="json"),
         "rules": rules.model_dump(mode="json"),
     }

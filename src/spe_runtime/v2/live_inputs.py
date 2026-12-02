@@ -26,7 +26,7 @@ from .contracts import (
     World,
 )
 from .interfaces import PlanAction
-from .knowledge_admission import OfflineKnowledgeInbox
+from .knowledge_admission import DiscoveryEvidence, OfflineKnowledgeInbox
 from .knowledge_edition import CATALOGUE, CoverageTable, EditionDraft, coverage_for, initial_money_facts
 from .operator_intake import Charter, Fact, is_truth, truth_is_current
 from .opportunity_levers import LEVERS, DatedRule, DatedRules
@@ -44,6 +44,7 @@ from .qualified_worker import (
 from .research_notebook import WorkingContext
 from .review_authority import SignedReviewReceipt
 from .routes import FinalReviewOutcome
+from .runtime_config import parse_private_document
 from .source_duplicates import check_source_duplicates
 from .source_selection import is_archived_preproposal
 
@@ -166,7 +167,7 @@ def observation(state, snapshot, rights=RIGHTS):
 
 
 def knowledge(state, cycle, snapshots, operators, parent=None, *, selection=None, source_catalog=DEFAULT_CATALOG,
-              working_context=()):
+              working_context=(), discovery_evidence=()):
     content = edition_content(state)
     for directory in ("content", "admissions", "inbox-snapshots", "inbox"):
         private_dir(state / directory)
@@ -192,6 +193,12 @@ def knowledge(state, cycle, snapshots, operators, parent=None, *, selection=None
         source_facts = tuple(f for f in source_facts if f.source_pin in use)
         selection_pin = pin("source-selection", selection)
         content.write(selection_pin, canonical(selection).encode())
+    discovery_pin = None
+    if discovery_evidence:
+        packet = parse_private_document(canonical({"cycle": cycle, "rows": list(discovery_evidence)}).encode(),
+                                        DiscoveryEvidence.model_validate_json, "discovery evidence")
+        discovery_pin = content.put("discovery-evidence", packet)
+        rights = pin("public-research", {"seed_policy": rights.sha256, "private_research_only": discovery_pin.sha256})
     cutoff = datetime.now(UTC)  # The signed inbox can arrive after the last public fetch.
     if parent is None:
         facts = initial_money_facts(cutoff)
@@ -223,6 +230,7 @@ def knowledge(state, cycle, snapshots, operators, parent=None, *, selection=None
         batches=tuple(b for b, _ in observations),
         source_duplicate_check=report_pin,
         source_selection=selection_pin,
+        discovery_evidence=discovery_pin,
         source_facts=source_facts,
         working_context=(content.put("owner-working-context", WorkingContext(notes=tuple(working_context)))
                          if working_context else None),

@@ -33,6 +33,10 @@ Temporal saves progress at each stage so a run can pause for review and resume a
 
 ## Start here
 
+The shipped research profile collects 25 feeds across Livepeer, competing services and world technology. A cycle keeps its original feed list. Shared source feedback helps the next search planner choose public research topics. It can search Hacker News, GitHub, Crossref and European public procurement notices. It checks up to three shortlisted sources, shows the passages it could read and records gaps. A software release can support a capability claim. Evidence of a purchase needs a buyer and an actual award or transaction.
+
+You can share individual review comments with future scouts. A selected research lead can become a private test plan with a hypothesis, a source, a check and a reason to stop. Spending and outreach need separate authorization.
+
 In the browser, Knowledge shows the source claims and agent proposals, their citations and your saved choices. Choose **Go to the next stage** to send the accepted facts and the proposals marked **Yes** to Opportunity. Opportunity uses those proposals as research leads and keeps their source checks and your comments. [Review a cycle in the browser](docs/LIVE-RUN.md#confirm-research-stages-from-the-artifact).
 
 To plan incentives from Pendle yield tokens (YTs) held until maturity, put the receiving wallet’s public address in a private file named `yt-receiving-wallet.txt` beside the local runtime configuration. Each new Opportunity checks the wallet on Ethereum and Arbitrum. Only verified proceeds still claimable from matured YTs enter the wallet budget. For open positions the report compares waiting until maturity with claiming earnings accrued so far and keeping the YTs. A read-only simulation checks whether one transaction can cover the open positions. Early claims reduce the payout pending at maturity. If the principal tokens (PTs) are redeemed and the principal is reinvested, newly received YTs start a new term. Opportunity and Plan use the same dated observation. An incomplete check leaves the available total unknown.

@@ -166,3 +166,63 @@ def test_packet_for_another_run_is_refused_before_consuming_receipt(knowledge_re
     refused = record(research().model_copy(update={"run": "different-run"}))
     assert refused["decision"] is None and refused["refusals"] == (("selection_mismatch",),)
     assert not runtime.journal.receipt_ledger(runtime.workflow_id(manifest) + "/review").records()
+
+
+def test_selected_research_becomes_a_reviewable_no_spend_test(knowledge_review, monkeypatch):
+    from spe_runtime.v2.live_inputs import plan
+    from spe_runtime.v2.opportunity_triage import triage
+    from spe_runtime.v2.plan_writer import PlanWriter
+
+    runtime, manifest, record = knowledge_review
+    packet = research()
+    selected = packet.rows[0].model_copy(update={
+        "statement": "A builder proposed tracking whether teams leave at integration or after credits end.",
+    })
+    packet = packet.model_copy(update={"rows": (selected, *packet.rows[1:])})
+    admitted = opportunity(runtime.content, manifest, record(packet), {})
+    state = admitted.state()
+    ctx = ActivityContext(admitted.context, "fixture-opportunity", "fixture-run", "scout")
+    test = {"lead_id": selected.id, "hypothesis": "Video builders abandon integration before pricing matters.",
+            "missing_evidence": "Where did builders stop, and did they actually try the integration?",
+            "free_test": "Read three public builder issue histories and count first failed integration steps.",
+            "stop_rule": "Park this idea if none records an integration failure."}
+    idea = {"idea": {"id": "builder-integration", "version": "1", "sha256": digest(test)},
+            "world_digest": state["world_digest"], "evidence": [], "research_test": test}
+    responses = {SCOUT_ROLES[0]: {"ideas": [idea]},
+                 SCOUT_ROLES[1]: {"ideas": [{**idea, "research_test": {**test, "lead_id": packet.rows[23].id}}]},
+                 SCOUT_ROLES[2]: {"ideas": [{**idea, "idea": {**idea["idea"], "id": "same-question-again"}}]},
+                 "synthesis_editor": {"idea_ids": ["builder-integration", "same-question-again"]}}
+
+    def invoke(call, route, prompt):
+        return ModelReply(output=responses[call.role], usage=usage_for(call, route, (20, 5)))
+
+    monkeypatch.setattr(runtime.ledger.adapter, "invoke_route", invoke)
+    port = LivePrompts(runtime.ledger.scoped("conditional-test"), admitted, runtime.content)
+    steps = runtime.workload(admitted, "conditional-test").steps
+    scouts = [steps[role](state, ctx) for role in SCOUT_ROLES]
+    assert len(scouts[0].get("scout_ideas", ())) == 1, "A reviewed lead can generate a conditional test"
+    assert not scouts[1].get("scout_ideas"), "A rejected lead cannot ground a test"
+    state["scout_ideas"] = scouts[0]["scout_ideas"] + scouts[2]["scout_ideas"]
+    state.update(steps["synthesis_editor"](state, ctx))
+    assert len(state["shortlist"]) == 1
+    state.update(triage(state, context=admitted.context, model_port=port, edition=admitted.edition, ideas={}))
+    assert state["triage_routes"] == {"builder-integration": "needs_research"} and not state["cases"]
+    assert len(state["gaps"]) == 1
+    gap = state["gaps"][0]
+    assert gap.research_lead_id == selected.id and gap.affected_claim == admitted.bundle.world.review
+    assert (gap.requested_scope, gap.resume_condition, gap.knowledge_request, gap.revisit_trigger) == (
+        test["hypothesis"], test["missing_evidence"], test["free_test"], test["stop_rule"])
+    item = review_items(runtime.content, admitted, state)["builder-integration"]
+    assert test["free_test"] in item.description and selected.source in item.source
+
+    # The supported adapter checks the approved body and carries its exact gaps into Plan.
+    state.update(decision="approve", committed_digest=digest(state["draft_body"]))
+    plan_input = plan(runtime.content, admitted, state, {})
+    writer = PlanWriter(runtime.content, plan_input.rights, lambda cycle, incoming: plan_input.source.completed())
+    update = writer(plan_input.state(), context=plan_input.context, model_port=port)
+    draft = update["draft"]
+    assert draft and draft.research == (gap,) and draft.goal_id is None
+    assert not draft.ideas and not draft.decision_line and not update["usage"]
+    assert runtime.content.get(update["artifact"].pin, type(draft)) == draft
+    with pytest.raises(ValueError, match="approved body"):
+        plan(runtime.content, admitted, {**state, "gaps": (gap.model_copy(update={"knowledge_request": "Altered"}),)}, {})

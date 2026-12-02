@@ -167,8 +167,11 @@ def _gates(
         verdict=challenge.outcome if challenge is not None else "unknown",
         evidence=challenge.evidence if challenge is not None else pin,
     )
-    if idea is None:
-        # A scout can find a new ID with no verified projection yet.
+    if scout.research_test and not scout.evidence:
+        # The unverified hypothesis cites a selected research lead separately from any formal facts.
+        g1 = CriterionResult(gate="G1", verdict="unknown", evidence=(edition.edition,))
+    if idea is None or scout.research_test:
+        # Research selections can never authorize execution, even when another idea has matching terms.
         return (
             g1,
             CriterionResult(gate="G2", verdict="unknown", evidence=(edition.charter_ref,)),
@@ -264,6 +267,7 @@ def _gap(
     criterion: CriterionResult,
     edition: Pin,
     context: Context,
+    research_receipt: Pin | None = None,
 ) -> Gap:
     question = idea.questions.get(criterion.gate) if idea else None
     if question is None:
@@ -290,6 +294,12 @@ def _gap(
         "revisit_trigger": _revisit_trigger(idea),
         "expires": question.expires,
     }
+    if (test := scout.research_test) and research_receipt:
+        payload.update(discriminator="conditional_research", research_lead_id=test.lead_id,
+                       affected_claim=research_receipt, requested_scope=test.hypothesis,
+                       knowledge_request=test.free_test, resume_condition=test.missing_evidence,
+                       revisit_trigger=test.stop_rule)
+        key = digest([scout.idea.id, test.lead_id, test.free_test])
     gap = Gap(schema="spe.gap.v1", pin=scout.idea, **payload)
     body = gap.model_dump(mode="json", by_alias=True, exclude={"pin"})
     return gap.model_copy(update={"pin": Pin(id=key, version="1", sha256=digest(body))})
@@ -385,7 +395,10 @@ def triage(
             challenge = None
         results = criteria[ident] = _gates(scout, idea, edition, context, challenge)
         route = routes[ident] = _route(results)
-        if route == TriageRoute.NEEDS_RESEARCH:
+        if route == TriageRoute.NEEDS_RESEARCH and scout.research_test:
+            # One experiment can answer the shared evidence gap; all six gate verdicts remain in the draft.
+            gaps.append(_gap(scout, None, results[0], world, context, state["bundle"].world.review))
+        elif route == TriageRoute.NEEDS_RESEARCH:
             gaps.extend(
                 _gap(scout, idea, result, world, context) for result in results if result.verdict == "unknown"
             )
@@ -422,7 +435,8 @@ def triage(
             refusals[ident] = "case_evidence_refused"
 
     cases.sort(key=lambda case: (ideas[case.idea_id].rank, case.idea_id))
-    revisit_triggers = {ident: _revisit_trigger(ideas.get(ident)) for ident in routes}
+    revisit_triggers = {s.idea.id: s.research_test.stop_rule if s.research_test else _revisit_trigger(ideas.get(s.idea.id))
+                        for s in scouts}
     update: NodeUpdate = {
         "triage_routes": routes,
         "criteria": criteria,

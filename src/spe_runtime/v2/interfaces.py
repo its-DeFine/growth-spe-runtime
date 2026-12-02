@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .contracts import (
     ID,
+    ID_MAX,
     Artifact,
     Batch,
     Closed,
@@ -98,10 +99,24 @@ class StatementDisposition(Closed):
     read_back_ref: Pin | None = None
 
 
+ResearchText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ID_MAX)]
+
+
+class ResearchTest(Closed):
+    """A hypothesis and private, no-spend test based on one selected Knowledge lead."""
+
+    lead_id: Hash
+    hypothesis: ResearchText
+    missing_evidence: ResearchText
+    free_test: ResearchText
+    stop_rule: ResearchText
+
+
 class ScoutIdea(Closed):
     idea: Pin
     world_digest: Hash
     evidence: tuple[Pin, ...]
+    research_test: ResearchTest | None = Field(default=None, exclude_if=is_none)
 
 
 class LeverComparison(Closed):
@@ -226,7 +241,7 @@ class PlanDraft(Closed):
     schema_: Literal["spe.plan.v1"] = Field(alias="schema")
     dated_at: Time
     world_digest: Hash
-    goal_id: ID
+    goal_id: ID | None
     unknown_slots: NonNegInt
     ideas: tuple[PlanIdea, ...] = Field(max_length=3)
     research: tuple[Gap, ...]
@@ -237,6 +252,8 @@ class PlanDraft(Closed):
 
     @model_validator(mode="after")
     def _decision_matches_recommendations(self) -> PlanDraft:
+        if self.goal_id is None and (self.ideas or not any(g.discriminator == "conditional_research" for g in self.research)):
+            raise ValueError("Only a conditional research plan can omit a charter goal")
         ids = tuple(idea.idea.id for idea in self.ideas)
         if tuple(line.idea_id for line in self.decision_line) != ids or len(set(ids)) != len(ids):
             raise ValueError("decision line must name each distinct recommended idea in order")

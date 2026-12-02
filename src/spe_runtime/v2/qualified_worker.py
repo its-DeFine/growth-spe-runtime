@@ -77,6 +77,7 @@ class KnowledgeAdmission(Admission):
     source_facts: tuple[Fact, ...] = ()
     source_selection: Pin | None = Field(default=None, exclude_if=lambda value: value is None)
     source_duplicate_check: Pin | None = Field(default=None, exclude_if=lambda value: value is None)
+    discovery_evidence: Pin | None = Field(default=None, exclude_if=lambda value: value is None)
     gaps: tuple[Gap, ...] = ()
 
     def state(self):
@@ -368,6 +369,8 @@ class Runtime:
                 model_port=model, verifier=review, rules=admission.rules, edition=admission.edition,
                 ideas=admission.ideas, workflow_version=WORKFLOW_VERSION,
                 policy_digest=admission.policy.sha256, tracer=self.scorer,
+                reviewed_leads=lambda: {row["id"] for row in
+                                        LivePrompts(None, admission, self.content).owner_reviewed_research()},
                 already_proposed=lambda scout: opportunity_item(admission, scout).key in seen,
             )
         else:

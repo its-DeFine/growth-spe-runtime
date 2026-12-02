@@ -26,10 +26,10 @@ Set the top-level `source_catalog` field in the runtime configuration before the
 
 | Value | Sources the collector requests |
 | --- | --- |
-| `"livepeer-7"` (default) | Livepeer's forum index, three forum threads, docs index, legacy node releases and a finalized Arbitrum block. |
-| `"ecosystem-25"` (opt in) | The same seven, plus releases for the new Livepeer node, the official blog, 13 competitor feeds and three world technology feeds. |
+| `"livepeer-7"` (legacy and omitted setting) | Livepeer's forum index, three forum threads, docs index, legacy node releases and a finalized Arbitrum block. |
+| `"ecosystem-25"` (shipped configuration) | The same seven, plus releases for the new Livepeer node, the official blog, 13 competitor feeds and three world technology feeds. |
 
-For the wider intake, add `"source_catalog": "ecosystem-25"` to the config. The feed lists include each source's address and item limit. See the [Livepeer feeds](../src/spe_runtime/source_lists/livepeer.json), [competitor feeds](../src/spe_runtime/source_lists/competitors.json) and [world technology feeds](../src/spe_runtime/source_lists/world_technology.json).
+The shipped profile uses the wider intake for new cycles. To collect only the seven Livepeer sources, set `"source_catalog": "livepeer-7"`. Existing cycles keep their saved source list. The feed lists include each source's address and item limit. See the [Livepeer feeds](../src/spe_runtime/source_lists/livepeer.json), [competitor feeds](../src/spe_runtime/source_lists/competitors.json) and [world technology feeds](../src/spe_runtime/source_lists/world_technology.json).
 
 A catalog lists available feeds. A completed collection records what each feed actually returned. A cycle keeps its catalog when resumed. Checkpoints created before this setting use the original seven. If a source fails, resume the same cycle to reuse successful snapshots and retry the missing source.
 

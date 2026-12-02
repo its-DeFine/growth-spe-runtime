@@ -99,6 +99,7 @@ def bind_scout_node(
     *,
     node: ScoutNode | None = None,
     already_proposed: Callable[[ScoutIdea], bool] | None = None,
+    reviewed_leads: Callable[[], set[str]] | None = None,
 ) -> Callable[[OpportunityState, Runtime], ShortlistUpdate]:
     """Bind a metered scout or editor for the standalone or integrated graph."""
     if name not in (*SCOUT_ROLES, SHORTLIST_NODE):
@@ -146,14 +147,35 @@ def bind_scout_node(
             ):
                 shortlist = ()
                 failures += (_failure(name, FailureRoute.PIN_MISMATCH, "invalid shortlist selection"),)
+            # Keep the editor's preferred version when scouts return the same hypothesis or test.
+            hypotheses, tests, distinct = set(), set(), []
+            for scout in shortlist:
+                if check := scout.research_test:
+                    hypothesis = " ".join(check.hypothesis.casefold().split())
+                    test = " ".join(check.free_test.casefold().split())
+                    if hypothesis in hypotheses or test in tests:
+                        continue
+                    hypotheses.add(hypothesis)
+                    tests.add(test)
+                distinct.append(scout)
+            shortlist = tuple(distinct)
             result["shortlist"] = shortlist
             if shortlist and update.get("proposed_terms"):
-                result["proposed_terms"] = update["proposed_terms"]
+                result["proposed_terms"] = {
+                    item.idea.id: update["proposed_terms"][item.idea.id] for item in shortlist
+                    if not item.research_test and item.idea.id in update["proposed_terms"]
+                }
         else:
             ideas = update.get("scout_ideas", ())
             result["scout_ideas"] = tuple(idea for idea in ideas if idea.world_digest == world_digest)
             if len(result["scout_ideas"]) != len(ideas):
                 failures += (_failure(name, FailureRoute.PIN_MISMATCH, "scout idea digest mismatch"),)
+            if any(i.research_test for i in result["scout_ideas"]):
+                selected = reviewed_leads() if reviewed_leads else set()
+                accepted = tuple(i for i in result["scout_ideas"] if not i.research_test or i.research_test.lead_id in selected)
+                if len(accepted) != len(result["scout_ideas"]):
+                    failures += (_failure(name, FailureRoute.PIN_MISMATCH, "research lead was not selected"),)
+                result["scout_ideas"] = accepted
             if already_proposed:
                 result["scout_ideas"] = tuple(i for i in result["scout_ideas"] if not already_proposed(i))
         if failures:
@@ -185,12 +207,13 @@ def shortlist_steps(
     scouts: Mapping[str, ScoutNode] | None = None,
     editor: ScoutNode | None = None,
     already_proposed: Callable[[ScoutIdea], bool] | None = None,
+    reviewed_leads: Callable[[], set[str]] | None = None,
 ) -> dict[str, Callable]:
     if scouts is not None and set(scouts) != set(SCOUT_ROLES):
         raise ValueError("exactly the three scout roles are required")
     return {
         **{role: bind_scout_node(role, model_port, tracer, node=scouts[role] if scouts else None,
-                                 already_proposed=already_proposed)
+                                 already_proposed=already_proposed, reviewed_leads=reviewed_leads)
            for role in SCOUT_ROLES},
         SHORTLIST_NODE: bind_scout_node(SHORTLIST_NODE, model_port, tracer, node=editor),
     }

@@ -210,3 +210,112 @@ def test_use_for_archived_preproposal_stays_background_and_raw_model_reply_is_re
         original = json.loads(db.execute("SELECT reply FROM provider_calls").fetchone()[0])
         assert [p["source"] for p in original["output"]["result"]["proposals"]] == sources
     assert [f.slot for f in manifest.source_facts] == ["livepeer.network.protocol_version"]
+
+
+def test_discovered_passage_reaches_review_with_verified_citation_and_no_new_facts(tmp_path, monkeypatch):
+    from base64 import b64encode
+    from types import SimpleNamespace
+
+    from test_public_search import transport as api_transport
+
+    from spe_runtime.v2.public_search import read_discovery_lead
+    from spe_runtime.v2.qualified_worker import load_admission
+    from spe_runtime.v2.review_form import review_page
+
+    cycle = "discovery-handoff"
+    saved_public_intake(tmp_path, cycle, datetime.now(UTC).isoformat())
+    snapshots = saved_snapshots(tmp_path, cycle)
+    choices = [{**{k: r[k] for k in ("citation_id", "source", "record_id", "url", "title")},
+                "reason": "Baseline source.", "desk": "livepeer", "decision": "context"}
+               for r in source_candidates(snapshots)]
+    selection = {"cycle": cycle, "purpose": "Does the tool measure failure?", "rows": choices}
+    repo = "https://github.com/livepeer/stream-tester"
+    url = repo + "/blob/master/README.md"
+    gap = "Does a test tool establish that a customer experienced a failure?"
+    # Native GitHub fields and the opening of the recorded livepeer/stream-tester README.
+    excerpt = "# Stream tester"
+    notice = "https://ted.europa.eu/en/notice/-/detail/397413-2025"
+    description = ("Subtitulado automático en directo de programas informativos de los centros territoriales "
+                   "que emiten en castellano.")
+
+    def upstream(request):
+        if str(request.url) == "https://api.ted.europa.eu/v3/notices/search":
+            assert json.loads(request.content)["query"] == "publication-number = 397413-2025"
+            # Fields of the buyer's published contract modification, June 19, 2025.
+            row = {"publication-number": "397413-2025", "publication-date": "2025-06-19+02:00",
+                   "notice-type": "can-modif", "links": {"html": {"ENG": notice}},
+                   "buyer-name": {"spa": ["Dirección de Compras de la Corporación de Radio y Televisión Española S.A."]},
+                   "contract-conclusion-date": ["2024-08-14"], "description-lot": {"spa": [description]}}
+            return httpx.Response(200, json={"notices": [row], "totalNoticeCount": 1, "timedOut": False})
+        assert str(request.url) == "https://api.github.com/repos/livepeer/stream-tester/readme"
+        return httpx.Response(200, json={"type": "file", "encoding": "base64", "html_url": url,
+                                         "content": b64encode(excerpt.encode()).decode()})
+
+    api_transport(monkeypatch, upstream)
+    read = {**read_discovery_lead({"url": repo}), "lead_url": repo, "title": "livepeer/stream-tester", "gap": gap}
+    missed = read_discovery_lead({"url": "https://livepeer.com"})
+    tender = read_discovery_lead({"url": notice})
+    assert tender["status"] == "read" and description in tender["text"] and "can-modif" in tender["text"]
+    admission = knowledge(tmp_path, cycle, snapshots, (), selection=selection, discovery_evidence=[read, missed, tender])
+    key = live_cycle.admit(tmp_path, {"state_dir": "."}, {"cycle": cycle}, admission)
+    read["text"] = "Later edited material."
+    admission = load_admission(tmp_path, key)
+    assert admission.source_facts == ()
+    content = edition_content(tmp_path)
+    config = RuntimeConfig.model_validate_json(
+        (Path(__file__).resolve().parents[1] / "deploy/local-live/runtime.json").read_bytes())
+    adapter = RoutedAdapter(config.models, enabled=True)
+    model = LivePrompts(ProviderLedger(tmp_path / "handoff.db", adapter, config.budget).scoped(cycle),
+                        admission, content)
+    captured = {}
+
+    def transport(route, prompt):
+        req = json.loads(prompt.split("\n", 1)[1])
+        desk = req.get("desk", "reviewer")
+        captured[desk] = req
+        if desk == "reviewer":
+            return json.dumps({"outcome": "pass", "findings": []}), (40, 5)
+        if desk == "livepeer":
+            proposals = []
+        else:
+            row, = [r for r in req["source_excerpts_as_data"] if r["source"] == "github_readme"]
+            assert row["url"] == url and row["excerpt"] == excerpt
+            procurement, = [r for r in req["source_excerpts_as_data"] if r["source"] == "ted_notice"]
+            assert procurement["url"] == notice and description in procurement["excerpt"]
+            assert "without an award" in procurement["context"]
+            assert missed["reason"] in json.dumps(req["discovery_gaps_as_data"])
+            cite = row["citation_id"] + " " + url
+            statement = 'The README names the tool “Stream tester”. Customer failures remain unmeasured.'
+            proposals = [
+                {"statement": statement, "source": cite},
+                {"statement": 'The authors report “a thousand paying buyers”.', "source": cite},
+                {"statement": statement, "source": row["citation_id"] + " https://invented.org"},
+                {"statement": statement, "source": missed["url"]},
+                {"statement": statement, "source": cite + " https://invented.org"},
+            ]
+        return json.dumps({"result": {"desk": desk, "fact_ids": [], "proposals": proposals,
+                           "coverage": {"scope": "Evidence inspected", "status": "partial", "missing": []}},
+                           "returns": []}), (60, 30)
+
+    monkeypatch.setattr(adapter, "run_subscription", transport)
+    for desk in ("livepeer", "market_competitor", "world_technology"):
+        reply = model.call("desk_analyst", {"desk": desk, "intake": []}, call_id=desk)
+        proposals = reply.output["result"]["proposals"]
+        if desk == "livepeer":
+            assert excerpt not in json.dumps(captured[desk]) and proposals == []
+        else:
+            assert len(proposals) == 1 and "Stream tester" in proposals[0]["statement"]
+            assert proposals[0]["source"].endswith(" " + url)
+    model.call("reviewer", {"draft": {}}, call_id="model-review")
+    reviewed = [r for r in captured["reviewer"]["source_excerpts_as_data"] if r["source"] == "github_readme"]
+    assert len(reviewed) == 1 and reviewed[0]["excerpt"] == excerpt and reviewed[0]["url"] == url
+    book = SimpleNamespace(admission=admission, research=None, draft_fields={}, draft_notice="",
+                           subject=admission.prior_edition, runtime=SimpleNamespace(content=content),
+                           state={}, pending={"run": cycle}, items={}, artifact_click=False, config=Path("runtime.json"))
+    html = review_page(book)
+    assert excerpt in html and url in html and missed["reason"] in html and 'Later edited material' not in html
+    assert notice in html and description in html and "2025-06-19" in html and "can-modif" in html
+    frozen = tmp_path / "content" / admission.discovery_evidence.sha256
+    frozen.write_bytes(frozen.read_bytes().replace(b"Stream tester", b"Stream solver"))
+    with pytest.raises((ValueError, RuntimeError)):
+        review_page(book)

@@ -32,11 +32,13 @@ from .item_review import (
     review_subject,
     selection,
 )
+from .knowledge_admission import DiscoveryEvidence
 from .live_review import sign_review, unsigned_review
 from .native_state import decode
 from .native_workflow import SPEWorkflow
 from .qualified_worker import Runtime, deliver_review, private_dir, write_immutable
 from .receipt_verifier import HUMAN_TO_RECEIPT
+from .research_notebook import Notebook
 from .review_authority import SignedReviewReceipt
 from .run_report import replace_file, temporal_link, yt_budget_lines
 from .truth_loop import checked_note, scope_of
@@ -245,13 +247,38 @@ def decision_controls(value, choice_name, note_name, comment, *, desk=False):
             f'{escape(comment)}</textarea></label>')
 
 
-def research_section(research, data):
+def feedback_targets(book):
+    """Bind each comment to its reviewed row. Only the desk label travels with shared text."""
+    topics = {"spe": "SPE desk", "livepeer": "Livepeer desk", "world_technology": "World technology desk",
+              "market_competitor": "Market competitor desk"}
+    prefix = ["review-feedback", book.admission.cycle_id, book.subject.sha256]
+    targets = {f"note-{n}": (digest([*prefix, "fact", ident]), "Source fact")
+               for n, ident in enumerate(book.items)}
+    for row in book.research.rows:
+        targets[f"desk-note-{row.id}"] = (digest([*prefix, "desk", row.id]), topics[row.desk])
+    return targets
+
+
+def feedback_buttons(book, notebook):
+    buttons = {}
+    for name, (key, _) in feedback_targets(book).items():
+        saved = notebook.get("source_updates", {}).get(key)
+        status = ""
+        if saved and saved["share"]:
+            status = (f'<details><summary>Shared for future source selection</summary>'
+                      f'<p>{escape(saved["text"])}</p></details>')
+        buttons[name] = (status + f'<button name="action" value="share/{notebook["revision"]}/{name}">'
+                         'Share this comment with future scouts</button>')
+    return buttons
+
+
+def research_section(research, data, buttons):
     from .claim_preview import citation_html, desk_name
 
     parts = [f'<input type="hidden" name="research-digest" value="{research.digest}">',
              '<h2>Desk proposals for Opportunity</h2>',
              ('<p>Choose Yes to send a proposal, its source checks, and your feedback to Opportunity as research. '
-              'No and Pending stay in your private review. These choices are separate from the fact book.</p>')]
+              'Opportunity receives only the Yes proposals. These choices are separate from the fact book.</p>')]
     if research.rows:
         parts.append('<button type="button" data-select-proposals="yes" hidden>Select all proposals</button> '
                      '<button type="button" data-select-proposals="no" hidden>Select none</button>')
@@ -265,6 +292,7 @@ def research_section(research, data):
                      f'<p>{escape(row.statement)}</p><p>Source: {citation_html(row.source)}</p>')
         parts.extend(f'<p><strong>Check against source:</strong> {escape(note)}</p>' for note in row.source_check)
         parts.append(decision_controls(value, choice_name, note_name, data.get(note_name, row.comment), desk=True))
+        parts.append(buttons.get(note_name, ""))
         parts.append('</fieldset>')
     parts.append(f'<p><output id="research-count">{selected}</output> of {len(research.rows)} desk proposals '
                  'will go to Opportunity. With zero selected, Opportunity receives no desk proposals.</p>')
@@ -272,11 +300,21 @@ def research_section(research, data):
     return "".join(parts)
 
 
-def review_page(book, data=None, error=""):
+def review_page(book, data=None, error="", notice=""):
     data = book.draft_fields if data is None else data
     stage = book.admission.kind
     parts = ['<form method="post" action="submit">']
+    buttons = {}
     if book.research is not None:
+        try:
+            notebook = Notebook(book.runtime.state, book.review_scope).read()
+        except (OSError, ValueError):
+            parts.append('<p>Feedback sharing is unavailable. You can still review and submit your choices.</p>')
+        else:
+            buttons = feedback_buttons(book, notebook)
+            parts.append('<p>To teach future scouts what to look for, share a comment beside its item. '
+                         'Scouts receive that comment and its desk label or “Source fact.” '
+                         'Sharing works with Yes, No or Pending. You can withdraw shared comments in Source updates.</p>')
         parts.append("<h2>Source evidence for the fact book</h2>"
                      "<p>Choose Yes to accept a fact, No to decline it, or Pending to leave it for later.</p>")
     elif stage != "plan":
@@ -288,7 +326,23 @@ def review_page(book, data=None, error=""):
     parts.append(pinned)
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
+    if notice:
+        parts.append(f'<p role="status">{escape(notice)}</p>')
     parts.append(f'<p>Awaiting your decision · {escape(book.admission.kind.title())} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
+    if getattr(book.admission, "discovery_evidence", None) is not None:
+        packet = DiscoveryEvidence.for_admission(book.runtime.content, book.admission)
+        parts.append('<details><summary>Source passages from discovery</summary>'
+                     '<p>These passages were supplied for research. You can inspect the source before choosing a proposal.</p>')
+        for row in packet.rows:
+            if row.gap:
+                parts.append(f'<p><strong>Research question</strong> {escape(row.gap)}</p>')
+            if row.status == "read":
+                parts.append(f'<p><a href="{escape(row.url, quote=True)}" target="_blank" rel="noreferrer">'
+                             f'{escape(row.title or row.url)}</a> · <code>{escape(row.citation)}</code></p>'
+                             f'<blockquote>{escape(row.text)}</blockquote><p>{escape(row.scope)}</p>')
+            else:
+                parts.append(f'<p><strong>Unread source</strong> {escape(row.title or row.url)} · {escape(row.reason)}</p>')
+        parts.append('</details>')
     if funding := getattr(book.admission, "yt_funding", None):
         parts.append('<section><h2>YT planning budget</h2><ul>')
         lines = yt_budget_lines(book.runtime.content, funding, book.admission.context.cutoff)
@@ -318,7 +372,8 @@ def review_page(book, data=None, error=""):
         parts.append(
             f'<fieldset><legend>{escape(item.slot)}</legend><p>{escape(claim_text(book, item))}</p>'
             f'<p>Source: {escape(item.source)} {links}</p>'
-            + decision_controls(value, f"keep-{n}", f"note-{n}", data.get(f"note-{n}", "")) + '</fieldset>'
+            + decision_controls(value, f"keep-{n}", f"note-{n}", data.get(f"note-{n}", ""))
+            + buttons.get(f"note-{n}", "") + '</fieldset>'
         )
     if book.artifact_click and stage == "plan":
         parts.append(plan_details(book.plan))
@@ -328,7 +383,7 @@ def review_page(book, data=None, error=""):
         if book.research is not None:
             if not book.items:
                 parts.append("<p>There are no new or changed source facts.</p>")
-            parts.append(research_section(book.research, data))
+            parts.append(research_section(book.research, data, buttons))
         meaning = {
             "knowledge": "Continue signs your fact-book decisions and your desk-proposal choices together.",
             "opportunity": "Continue to Plan with the opportunities you accepted. "
@@ -445,6 +500,16 @@ class ReviewHandler(FormHandler):
                     return
                 if remaining.pop("research-digest", "") != book.research.digest:
                     self.unavailable("The saved choices or source checks changed. Review the current version.")
+                    return
+                if action.startswith("share/"):
+                    _, revision, name = action.split("/", 2)
+                    target = feedback_targets(book).get(name)
+                    if target is None or name not in remaining or not revision.isdecimal():
+                        raise ValueError("Choose a comment on this review to share.")
+                    key, topic = target
+                    Notebook(book.runtime.state, book.review_scope).save_source_update(
+                        int(revision), text=remaining[name], share=True, update_id=key, review_topic=topic)
+                    self.show(review_page(book, data, notice="Shared for future source selection. Your review is still open."))
                     return
                 research = read_research(book, remaining)
             if action in ("all", "none") and book.admission.kind != "plan":

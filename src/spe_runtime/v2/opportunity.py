@@ -38,6 +38,7 @@ def build_opportunity(
     policy_digest: Hash,
     tracer: Tracer | None = None,
     already_proposed=None,
+    reviewed_leads=None,
 ) -> Workload:
     """Compose the S13 nodes; approval commits the pinned body to the checkpoint."""
     kind = "opportunities"
@@ -161,7 +162,8 @@ def build_opportunity(
         "opportunity", OpportunityRunState,
         {
             "admit": validate_input,
-            **shortlist_steps(model_port=model_port, tracer=tracer, already_proposed=already_proposed),
+            **shortlist_steps(model_port=model_port, tracer=tracer, already_proposed=already_proposed,
+                              reviewed_leads=reviewed_leads),
             "challenger": run_challenger,
             "challenge_join": join_challenges,
             "triage": run_triage,

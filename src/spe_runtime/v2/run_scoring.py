@@ -69,7 +69,8 @@ def score_artifact(kind: str, body: dict) -> tuple[RunScore, ...]:
     elif kind == "plan":
         ideas = body["ideas"]
         checks = {
-            "goal_named": _result([bool(body["goal_id"].strip())]),
+            "goal_named": ("unknown" if body["goal_id"] is None and not ideas
+                           else _result([bool((body["goal_id"] or "").strip())])),
             "recommendations_match_goal": _result(row["goal_id"] == body["goal_id"] for row in ideas),
             "within_budget": _result(Decimal(row["cost"]) <= Decimal(row["budget"]) for row in ideas),
             "testable": _result(

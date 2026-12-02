@@ -125,6 +125,14 @@ def opportunity_item(admission, scout):
     terms = admission.ideas.get(ident)
     supported = set(admission.edition.supported_facts)
     evidence = sorted({(p.id, p.sha256) for p in scout.evidence if p in supported})
+    if test := scout.research_test:
+        # A new wallet observation alone cannot change this private, no-spend research question.
+        fingerprint = digest([test.lead_id, evidence, test.hypothesis.casefold(), test.free_test.casefold(),
+                              test.missing_evidence.casefold(), test.stop_rule.casefold()])
+        description = (f"Conditional research: {test.hypothesis}\nMissing evidence: {test.missing_evidence}"
+                       f"\nPrivate test (no spend): {test.free_test}\nStop: {test.stop_rule}")
+        return ReviewItem(ident, ident, f"Selected research lead {test.lead_id}", fingerprint,
+                          digest(["conditional_research", fingerprint]), description)
     # The workflow, survey date, world digest and model-generated idea pin can
     # all rotate on a reread. Compare the inputs that can change this proposal.
     inputs = {
@@ -164,6 +172,12 @@ def review_items(content, admission, state):
         for scout in state["shortlist"]:
             row = opportunity_item(admission, scout)
             links = opportunity_links(content, admission.edition.supported_facts, scout, body)
+            if scout.research_test:
+                from .run_report import reviewed_source
+                gap = next((g for g in state["gaps"] if g.candidate == scout.idea
+                            and g.discriminator == "conditional_research"), None)
+                if gap and (source := reviewed_source(content, gap)):
+                    row = replace(row, source=f"{row.source} · {source}")
             if terms := body.get("proposed_terms", {}).get(row.id):
                 row = replace(row, description=describe_proposal(terms, body["routes"][row.id], body["supported_facts"]))
             rows[row.id] = replace(row, source_links=links)

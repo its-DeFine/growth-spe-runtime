@@ -103,6 +103,8 @@ class Coaching(Closed):
 class SourceUpdate(Closed):
     text: Text
     share: bool = False
+    review_topic: Literal["Source fact", "SPE desk", "Livepeer desk", "Market competitor desk",
+                          "World technology desk"] | None = None
 
 
 class SavedNotebook(Closed):
@@ -118,7 +120,8 @@ def coaching_id(cycle, item_kind, item_key):
 
 
 def _released_source_updates(data):
-    return [{"id": key, "item_kind": "source_update", "authority": "owner_source_guidance", "text": update.text}
+    return [{"id": key, "item_kind": "source_update", "authority": "owner_source_guidance",
+             **update.model_dump(exclude={"share"}, exclude_none=True)}
             for key, update in data.source_updates.items() if update.share]
 
 
@@ -171,7 +174,7 @@ class Notebook:
         result = {"revision": data.revision, "notes": notes,
                   "coaching": {k: c.model_dump(exclude_none=True) for k, c in data.coaching.items()}}
         if data.source_updates:
-            result["source_updates"] = {k: update.model_dump() for k, update in data.source_updates.items()}
+            result["source_updates"] = {k: update.model_dump(exclude_none=True) for k, update in data.source_updates.items()}
         return result
 
     def model_context(self):
@@ -248,19 +251,26 @@ class Notebook:
             self._editable_note(data, note_id)
             del data.notes[note_id]
 
-    def save_source_update(self, revision, *, text, share=False, update_id=None):
-        try:
-            update = SourceUpdate(text=text, share=share)
-        except ValidationError:
-            raise ValueError("Use 1 to 4000 characters without credential-like text for a source update.") from None
-        with self._edit(revision) as data:
-            if update_id is None:
+    def save_source_update(self, revision, *, text, share=False, update_id=None, review_topic=None):
+        with self._locked() as data:
+            previous = data.source_updates.get(update_id)
+            try:
+                update = SourceUpdate(text=text, share=share,
+                                      review_topic=review_topic or (previous.review_topic if previous else None))
+            except ValidationError:
+                raise ValueError("Use 1 to 4000 characters without credential-like text for a source update.") from None
+            if review_topic and previous == update:
+                return update_id
+            if type(revision) is not int or revision != data.revision:
+                raise ValueError("The notebook changed. Check the current feedback before sharing or editing again.")
+            if update_id is not None and not previous and not review_topic:
+                raise ValueError("This source update does not exist.")
+            if not previous:
                 if len(data.source_updates) >= 256:
                     raise ValueError("The notebook has 256 source updates. Remove an old update before adding another.")
-                update_id = uuid4().hex
-            elif update_id not in data.source_updates:
-                raise ValueError("This source update does not exist.")
+                update_id = update_id or uuid4().hex
             data.source_updates[update_id] = update
+            self._write(data)
         return update_id
 
     def delete_source_update(self, revision, update_id):

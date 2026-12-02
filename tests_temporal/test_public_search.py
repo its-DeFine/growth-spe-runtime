@@ -1,4 +1,5 @@
 import json
+from base64 import b64encode
 from pathlib import Path
 
 import httpx
@@ -84,3 +85,76 @@ def test_empty_search_and_failure_are_distinct(monkeypatch):
     for message in ("HTTP 302", "HTTP 429", "incomplete", "invalid search data", "size limit"):
         with pytest.raises(public_search.PublicSearchError, match=message):
             public_search.search_public("github", "video decoder")
+
+
+def test_retained_leads_read_the_original_public_record(monkeypatch):
+    # Fields and brief excerpts from the actual public records at the three API URLs below.
+    github = "https://github.com/livepeer/stream-tester"
+    readme = github + "/blob/master/README.md"
+    doi = "10.61336/bn5zm292"
+    hn = "https://hn.algolia.com/api/v1/items/2262748"
+    data = {
+        "https://api.github.com/repos/livepeer/stream-tester/readme": {
+            "type": "file", "encoding": "base64", "html_url": readme, "path": "README.md",
+            "content": b64encode(b"# Stream tester").decode()},
+        "https://api.crossref.org/works/" + doi: {"status": "ok", "message": {
+            "DOI": doi, "URL": "https://doi.org/" + doi, "abstract": "<jats:p>Digital payment systems</jats:p>"}},
+        hn: {"type": "story", "id": 2262748, "author": "auston", "text": "Last September I started",
+             "children": [{"text": "A comment by a different person"}]},
+    }
+    fetched = []
+
+    def read(request):
+        fetched.append(str(request.url))
+        assert request.method == "GET" and not ({"authorization", "cookie"} & set(request.headers))
+        return httpx.Response(200, json=data[str(request.url)])
+
+    transport(monkeypatch, read)
+    for url, citation, kind, text in [
+        (github, readme, "github_readme", "# Stream tester"),
+        ("https://doi.org/" + doi, "https://doi.org/" + doi, "crossref_abstract", "Digital payment systems"),
+        (hn, hn, "hn_story", "Last September I started"),
+    ]:
+        result = public_search.read_discovery_lead({"url": url, "title": "Public result", "snippet": "Index only"})
+        assert result == {"status": "read", "url": citation, "source_kind": kind, "text": text, "reason": ""}
+    assert fetched == list(data)
+    hn_post = {"objectID": "2262748", "url": None, "title": "Tell HN: live streaming", "story_text": "By the author"}
+    assert public_search._results("hn", {"hits": [hn_post]})[0]["url"] == hn
+    linked = {**hn_post, "url": "https://livepeer.com"}
+    assert public_search._results("hn", {"hits": [linked]})[0]["url"] == linked["url"]
+
+
+def test_lead_reader_keeps_unread_pages_as_leads(monkeypatch):
+    calls = []
+
+    def read(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            return httpx.Response(302, headers={"Location": "https://example.org/private"})
+        if len(calls) == 2:
+            return httpx.Response(200, json={"id": 1, "type": "story", "author": "person", "text": None})
+        return httpx.Response(200, content=b"x" * (public_search.MAX_BYTES + 1))
+
+    transport(monkeypatch, read)
+    assert public_search._eligible_url("https://example.org/team/project")
+    for url in ["https://livepeer.com", "https://github.com/../local", "https://127.0.0.1/private",
+                "https://github.com.evil.com/team/project", "https://user:pass@example.org/team/project",
+                "https://doi.org/10.61336/bn5zm292", "https://hn.algolia.com/api/v1/items/1",
+                "https://github.com/livepeer/stream-tester"]:
+        result = public_search.read_discovery_lead({"url": url, "title": "A title", "snippet": "Never use this"})
+        assert result["status"] == "unavailable" and result["text"] == "" and result["reason"]
+    assert calls == ["https://api.crossref.org/works/10.61336/bn5zm292",
+                     "https://hn.algolia.com/api/v1/items/1", "https://api.github.com/repos/livepeer/stream-tester/readme"]
+
+
+def test_lead_excerpt_is_plain_redacted_bounded_and_tied_to_the_item(monkeypatch):
+    item = {"id": 2262748, "type": "story", "author": "auston"}
+    address = "0x" + "1" * 40
+    content = f"<script>hidden()</script><p>Contact researcher@example.org {address}.</p>" + " data" * 950
+    replies = iter([{**item, "text": content}, {**item, "id": 10, "text": "Wrong item"}])
+    transport(monkeypatch, lambda request: httpx.Response(200, json=next(replies)))
+    lead = {"url": "https://news.ycombinator.com/item?id=2262748"}
+    text = public_search.read_discovery_lead(lead)["text"]
+    assert len(text) == public_search.MAX_SOURCE_TEXT
+    assert text.startswith("Contact [EMAIL] [REDACTED].") and "hidden()" not in text
+    assert public_search.read_discovery_lead(lead)["status"] == "unavailable"

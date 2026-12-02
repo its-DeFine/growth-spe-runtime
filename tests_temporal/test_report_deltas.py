@@ -3,6 +3,10 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pytest
+from test_qualified_worker import authority  # noqa: F401
+from test_reviewed_research import knowledge_review, research  # noqa: F401
+
 from spe_runtime.contracts import digest
 from spe_runtime.v2.contracts import Pin
 from spe_runtime.v2.knowledge_edition import CATALOGUE, Charter, EditionDraft, FactReason, UpdateRecord
@@ -14,6 +18,58 @@ STAMP = datetime(2026, 11, 27, tzinfo=UTC)
 
 def pin(name):
     return Pin(id=name, version="1", sha256=digest(name))
+
+
+@pytest.mark.parametrize("stage", ["opportunity", "plan"])
+def test_conditional_research_report_shows_the_source_test_and_stop(tmp_path, knowledge_review, stage):  # noqa: F811
+    from spe_runtime.v2.interfaces import PlanDraft, ResearchTest, ScoutIdea
+    from spe_runtime.v2.live_inputs import opportunity
+    from spe_runtime.v2.opportunity_triage import triage
+
+    runtime, manifest, record = knowledge_review
+    packet = research()
+    citation = packet.rows[0].source
+    lead = packet.rows[0].model_copy(update={"source": citation + "?access=private-test-parameter"})
+    packet = packet.model_copy(update={"rows": (lead, *packet.rows[1:])})
+    admitted = opportunity(runtime.content, manifest, record(packet), {})
+    test = ResearchTest(lead_id=lead.id, hypothesis="Buyers renew captioning after free credits end.",
+                        missing_evidence="A buyer must report their first paid renewal.",
+                        free_test="Read three public event follow-ups.", stop_rule="Stop after three without a renewal.")
+    scout = ScoutIdea(idea=pin("caption-renewal"), evidence=(), world_digest=admitted.edition.edition.sha256,
+                      research_test=test)
+    state = {**admitted.state(), "shortlist": (scout,)}
+    state.update(triage(state, context=admitted.context, model_port=None, edition=admitted.edition, ideas={}))
+    gap, = state["gaps"]
+    if stage == "plan":
+        draft = PlanDraft(schema="spe.plan.v1", dated_at=STAMP, world_digest=scout.world_digest, goal_id=None,
+                          decision_line=(), unknown_slots=1, ideas=(), research=(gap,), rejected_count=0,
+                          rejection_reasons=(), limits=(), operator_fact_refs=())
+        state = {"draft": draft}
+    snapshot = stage_snapshot(stage, state, runtime.content)
+    report = RunReports(tmp_path).write("report-cycle", "fixture workflow", stage, "awaiting_review", snapshot)
+    for name in ("report.html", "report.md"):
+        output = (report / name).read_text()
+        assert all(value in output for value in
+                   (test.hypothesis, test.missing_evidence, test.free_test, test.stop_rule, citation))
+        assert "Spending authorized" in output and "None" in output
+        assert packet.rows[23].source not in output
+        assert "private-test-parameter" not in output
+    assert "private-test-parameter" not in (report / "stages.json").read_text()
+    if stage == "plan":
+        assert snapshot["plans"] == [] and snapshot["research"] == [gap.model_dump(mode="json", by_alias=True)]
+        assert "No plans recorded" not in (report / "report.md").read_text()
+        ordinary_gap = gap.model_copy(update={"discriminator": "resources", "research_lead_id": None})
+        prior_draft = draft.model_copy(update={"goal_id": "previous-goal", "research": (ordinary_gap,)})
+        prior = stage_snapshot("plan", {"draft": prior_draft}, runtime.content)
+        assert "research" not in prior and prior["gaps"] == [ordinary_gap.knowledge_request]
+        prior_report = RunReports(tmp_path).write("prior-cycle", "prior workflow", "plan", "completed", prior)
+        assert "Research-only plan" not in (prior_report / "report.html").read_text()
+    else:
+        empty = {**admitted.state(), "shortlist": ()}
+        empty.update(triage(empty, context=admitted.context, model_port=None, edition=admitted.edition, ideas={}))
+        snapshot = stage_snapshot(stage, empty, runtime.content)
+        empty_report = RunReports(tmp_path).write("empty-cycle", "empty workflow", stage, "completed", snapshot)
+        assert "This Opportunity draft contains no candidates." in (empty_report / "report.html").read_text()
 
 
 def test_recorded_delta_names_the_desk_date_change_and_citation(tmp_path):

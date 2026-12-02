@@ -74,6 +74,23 @@ def locate_sources(batches):
     return index
 
 
+def reviewed_source(content, gap):
+    """Read the selected lead from the content-addressed Knowledge review behind this test."""
+    from .item_review import REVIEW_PIN, ItemReview
+    from .review_authority import SignedReviewReceipt
+
+    receipt = content.get(gap.affected_claim, SignedReviewReceipt).receipt
+    if (receipt.decision in ("accept", "supersede") and receipt.approved_output == gap.edition
+            and receipt.candidate and receipt.candidate.id == REVIEW_PIN):
+        ballot = content.get(receipt.candidate, ItemReview)
+        if ballot.research and ballot.subject == receipt.subject and ballot.research.run == receipt.continuation_id:
+            for row in ballot.research.rows:
+                if row.id == gap.research_lead_id and row.selected is True:
+                    return " ".join((safe_url(token) or "[source withheld]") if "://" in token else token
+                                    for token in row.source.split())
+    return None
+
+
 def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoenix=None):
     """Project only business fields; never include prompts or signed envelopes."""
     artifact = state.get("artifact")
@@ -95,7 +112,8 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         "route": str(state.get("day_route") or "").replace("_", " "),
         "failures": [f"{row.node}: {row.route.value}" for row in state.get("failures", ())],
         "gaps": [
-            gap.knowledge_request for gap in (*state.get("gaps", ()), *(draft.research if draft else ()))
+            (gap.resume_condition if gap.discriminator == "conditional_research" else gap.knowledge_request)
+            for gap in (*state.get("gaps", ()), *(draft.research if draft else ()))
             if gap.status != "resolved"
         ],
         "scores": [], "facts": {}, "opportunities": [], "plans": [],
@@ -143,9 +161,19 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
                 if key in body["proposed_terms"]:
                     row["proposal"] = describe_proposal(body["proposed_terms"][key], body["routes"][key], body["supported_facts"])
         result["scores"] = [wire(row) for row in score_artifact("opportunities", body)]
+        if not result["opportunities"]:
+            result["opportunity_result"] = "no_candidates"
     if draft:
         result["plans"] = [wire(row) for row in draft.ideas]
         result["scores"] = [wire(row) for row in score_artifact("plan", wire(draft))]
+    if (stage == "plan" and draft) or (stage == "opportunity" and body):
+        gaps = draft.research if stage == "plan" else state.get("gaps", ())
+        tests = [gap for gap in gaps if gap.discriminator == "conditional_research"]
+        if tests:
+            result["research"] = [wire(gap) for gap in tests]
+            result["research_sources"] = {gap.research_lead_id: reviewed_source(content, gap) for gap in tests}
+            if stage == "plan":
+                result["research_goal"] = draft.goal_id
     return result
 
 
@@ -358,13 +386,32 @@ def sections_for(stages, *, preview_config=None):
             sections.append((name, items or ["No new or changed facts recorded."], []))
 
     gaps, verdict, opportunities, plans, scores = [], [], [], [], []
+    test_sections = []
+    plan_tests = {test["pin"]["sha256"] for test in stages.get("plan", {}).get("research", ())}
     for stage, row in ordered_stages(stages):
         name = label(stage)
         gaps.extend(f"{name}: {item}" for item in {*row["gaps"], *row["failures"]})
         if reviewer := row["reviewer"]:
             verdict.append(f"{name}: {reviewer['outcome']}")
             verdict.extend(f"{finding['severity']}: {finding['detail']}" for finding in reviewer["findings"])
+        tests = row.get("research", ())
+        test_candidates = {test["candidate"]["id"] for test in tests}
+        for test in tests:
+            if stage == "opportunity" and test["pin"]["sha256"] in plan_tests:
+                continue
+            source = row.get("research_sources", {}).get(test["research_lead_id"]) or ""
+            links = [(f"Read source at {urlsplit(url).hostname}", url)
+                     for token in source.split() if (url := safe_url(token))]
+            citation = " ".join(token for token in source.split() if "://" not in token)
+            details = [f"Hypothesis — {test['requested_scope']}",
+                       f"Evidence needed — {test['resume_condition']}", f"No-spend test — {test['knowledge_request']}",
+                       f"Stop rule — {test['revisit_trigger']}"]
+            if citation or not links:
+                details.append(f"Source — {citation or 'Unavailable in the selected Knowledge record.'}")
+            test_sections.append((f"{stage.title()} research test", details, links))
         for case in row["opportunities"]:
+            if case["idea_id"] in test_candidates:
+                continue
             if case.get("proposal"):
                 opportunities.append(case["proposal"])
                 continue
@@ -373,6 +420,15 @@ def sections_for(stages, *, preview_config=None):
                 f"{case['idea_id']} · {case.get('route') or 'not decided'} · Cost: {cost}"
                 f" · Owner: {display(case.get('owner'))}"
             )
+        if stage == "opportunity" and tests:
+            count = len(tests)
+            opportunities.append(f"This draft proposes {count} research {'test' if count == 1 else 'tests'}.")
+            opportunities.append("Spending authorized by these tests — None.")
+        if stage == "plan" and tests:
+            if not row["plans"]:
+                plans.append("Research-only plan. Spending authorized — None.")
+            if goal := row.get("research_goal"):
+                plans.append(f"Recorded growth goal — {goal}")
         for idea in row["plans"]:
             plans.append(f"{idea['idea']['id']} · Cost: {money(idea['cost'], idea['currency'])}"
                          f" · Owner: {idea['owner']} · Stop: {idea['stop_rule']}")
@@ -384,8 +440,14 @@ def sections_for(stages, *, preview_config=None):
     sections.extend([
         ("Open gaps", sorted(gaps) or ["No open gaps recorded."], []),
         ("Reviewer verdict", verdict or ["No reviewer verdict recorded."], []),
-        ("Opportunities", opportunities or ["No opportunities recorded."], []),
-        ("Plans", plans or ["No plans recorded."], []),
+        ("Opportunities", opportunities or [("This Opportunity draft contains no candidates."
+                                            if stages.get("opportunity", {}).get("opportunity_result") == "no_candidates"
+                                            else "No opportunities recorded.")], []),
+        ("Plans", plans or [("Plan is waiting for the Opportunity decision."
+                             if stages.get("opportunity", {}).get("research") and "plan" not in stages
+                             and stages["opportunity"]["phase"] == "awaiting_review"
+                             else "No plans recorded.")], []),
+        *test_sections,
         ("Scores", scores or ["No scores recorded."], []),
         ("Trace and timeline", [], evidence),
     ])
@@ -409,6 +471,10 @@ def short(value, limit=150):
 def at_a_glance(stages, delta, new, changed):
     """A plain-language summary so the owner can decide in one read."""
     lines = []
+    plan = stages.get("plan", {})
+    if plan.get("research") and not plan["plans"]:
+        count = len(plan["research"])
+        lines.append(f"The Plan contains {count} no-spend research {'test' if count == 1 else 'tests'}.")
     for stage, row in ordered_stages(stages):
         name = label(stage)
         if row["binding_digest"] and row["phase"] == "awaiting_review":
