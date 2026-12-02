@@ -9,9 +9,17 @@ import httpx
 import pytest
 
 from spe_runtime.public_sources import ENDPOINTS as ORIGINAL_ENDPOINTS
-from spe_runtime.public_sources import saved_snapshots
-from spe_runtime.source_catalog import DEFAULT_CATALOG, ECOSYSTEM_CATALOG, ENDPOINTS, SOURCES
+from spe_runtime.public_sources import parse, saved_snapshots
+from spe_runtime.source_catalog import (
+    DEFAULT_CATALOG,
+    ECOSYSTEM_CATALOG,
+    ENDPOINTS,
+    GPU_MARKET_CATALOG,
+    SOURCES,
+    source_ids,
+)
 from spe_runtime.v2.live_cycle import run_cycle
+from spe_runtime.v2.live_inputs import source_rights
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,7 +71,7 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs))
     settings = json.loads((ROOT / "deploy/local-live/runtime.json").read_bytes())
     config = tmp_path / "runtime.json"
-    assert settings["source_catalog"] == ECOSYSTEM_CATALOG
+    assert settings["source_catalog"] == GPU_MARKET_CATALOG
     # Exercise a narrow enrollment explicitly. Existing cycles retain its frozen set of feeds.
     config.write_text(json.dumps({**settings, "source_catalog": DEFAULT_CATALOG}))
     state = tmp_path / settings["state_dir"]
@@ -93,17 +101,106 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     with pytest.raises(ValueError, match="incomplete"):
         saved_snapshots(wide_state, wide["cycle"], ECOSYSTEM_CATALOG)
 
-    # The next config selects seven; the active partial cycle still owns its original 25.
+    # The new profile is configured, but this unfinished cycle still owns its original 25.
     calls.clear()
     unavailable.clear()
-    config.write_text(json.dumps({**settings, "state_dir": "wide", "source_catalog": DEFAULT_CATALOG}))
+    config.write_text(json.dumps({**settings, "state_dir": "wide", "source_catalog": GPU_MARKET_CATALOG}))
     asyncio.run(run_cycle(config, collect_only=True))
     assert calls == {"arxiv": 1}
     saved = {s["source"]: s for s in saved_snapshots(wide_state, wide["cycle"], ECOSYSTEM_CATALOG)}
-    assert set(saved) == set(ENDPOINTS)
+    assert tuple(saved) == source_ids(ECOSYSTEM_CATALOG)
+    assert source_rights(ECOSYSTEM_CATALOG).sha256 == "fc89d2a0ad9751c8a13113885671c3cdeec7ef09726d574fecbabe1961041023"
     assert Counter(SOURCES[s]["desk"] for s in saved) == {"livepeer": 9, "market_competitor": 13, "world_technology": 3}
     assert saved["hn-video"]["records"][0]["record_id"] == "202"
     assert len(saved["runpod"]["records"]) == len(saved["venice"]["records"]) == 2
     assert "$0.25" in saved["venice"]["records"][0]["text"]
     assert saved["venice"]["records"][0]["policy_revision"] != original[0]["records"][0]["policy_revision"]
     assert saved_snapshots(state, current["cycle"]) == original
+
+
+def test_daily_catalog_collects_targeted_article_sources_without_changing_the_old_catalog():
+    daily = source_ids(GPU_MARKET_CATALOG)
+    old = source_ids(ECOSYSTEM_CATALOG)
+    assert set(old) - set(daily) == {"arxiv"}
+    new = {name: SOURCES[name]["review_category"] for name in daily if name not in old}
+    assert new == {
+        "arxiv-serving": "Research papers", "arxiv-video-serving": "Research papers",
+        "akash-news": "Competitor news", "coreweave-news": "Competitor news",
+        "silicondata-market": "GPU market", "hpcwire-gpu": "GPU market", "amd-news": "GPU market",
+    }
+    for source in ("arxiv-serving", "arxiv-video-serving"):
+        query = httpx.URL(ENDPOINTS[source]).params
+        assert query["prefix"] == "10.48550" and query["sort"] == "-created"
+        assert "descriptions.description:(GPU OR GPUs)" in query["query"]
+        assert "latency OR throughput" in query["query"]
+    assert "titles.title:video" in httpx.URL(ENDPOINTS["arxiv-video-serving"]).params["query"]
+    assert httpx.URL(ENDPOINTS["hpcwire-gpu"]).params["post_type"] == "post"
+
+
+def test_article_provenance_from_publisher_responses():
+    # Relevant fields from the Dec 2 article listings. DataCite indexes the arXiv deposit.
+    doi = "10.48550/arxiv.2611.23226"
+    entry = {
+        "id": doi,
+        "attributes": {
+            "titles": [{"title": "FastFrames: Video Generation at Interactive Latency"}],
+            "url": "https://arxiv.org/abs/2611.23226",
+            "descriptions": [],
+            "dates": [
+                {"date": "2026-11-17T18:59:13Z", "dateType": "Submitted", "dateInformation": "v1"},
+                {"date": "2026-11-26T08:16:07Z", "dateType": "Submitted", "dateInformation": "v2"},
+                {"date": "2026-11-30T02:18:19Z", "dateType": "Updated", "dateInformation": "v2"},
+                {"date": "2026-11", "dateType": "Available", "dateInformation": "v1"},
+            ],
+        },
+    }
+    paper, = parse("arxiv-video-serving", json.dumps({"data": [entry]}).encode())
+    assert paper["url"] == entry["attributes"]["url"]
+    assert paper["source_updated_at"] == "2026-11-26T08:16:07Z"
+    assert paper["native_revision"] == {"doi": doi, "first_submitted_at": "2026-11-17T18:59:13Z"}
+    entry["attributes"]["url"] = "https://arxiv.org/abs/2611.41045"
+    with pytest.raises(ValueError, match="arXiv article"):
+        parse("arxiv-serving", json.dumps({"data": [entry]}).encode())
+
+    # Both official blog listings use linked headings. Akash supplies an ISO day,
+    # Silicon Data prints its byline and day together. A navigation link has neither.
+    akash = b'<a href="/blog/">Blog</a><a href="/blog/introducing-akash-compute-forwards"><span>' \
+            b'<time datetime="2026-11-17T00:00:00.000Z"> Nov 17, 2026 </time></span>' \
+            b'<h3> Introducing Akash Compute Forwards: A Forward Market for the GPU-Hour </h3></a>'
+    post, = parse("akash-news", akash)
+    assert post["url"] == "https://akash.network/blog/introducing-akash-compute-forwards"
+    assert post["source_updated_at"] == "2026-11-17T00:00:00.000Z"
+    silicon = ('<a href="/blog/gpu-rents-outrun-forward-curve-h100-b200">'
+               '<p>Steve Hou<!-- --> • <!-- -->Dec 1, 2026</p>'
+               '<h3>GPU Rents Have Outrun Their Own Forward Curve for a Year</h3></a>')
+    article, = parse("silicondata-market", silicon.encode())
+    assert article["url"].endswith("/blog/gpu-rents-outrun-forward-curve-h100-b200")
+    assert article["source_updated_at"] == "2026-12-01T00:00:00+00:00"
+    assert article["text"] == "GPU Rents Have Outrun Their Own Forward Curve for a Year"
+
+
+def test_competitor_category_contains_article_evidence_from_multiple_publishers():
+    # Excerpts from the first articles in the Dec 2 publisher responses. IR feeds
+    # in the same window supplied only titles and cannot support an article claim.
+    entries = {
+        "coreweave": (
+            "Introducing SUNK: A Slurm on Kubernetes Implementation for HPC and Large Scale AI",
+            "https://wf.coreweave.com/blog/sunk-slurm-on-kubernetes-implementations",
+            "Tue, 01 Dec 2026 15:46:03 GMT",
+            "CoreWeave's SUNK, a Slurm on Kubernetes implementation, simplifies running HPC and large-scale AI workloads",
+        ),
+        "together": (
+            "Distilling Kimi-K3.1-Pro into Qwen3.8-27B: Teaching a model a new language",
+            "https://www.together.ai/blog/distilling-kimi-into-qwen",
+            "Thu, 26 Nov 2026 00:00:00 GMT",
+            "Qwen3.8-27B answered in Thai when asked for Lao.",
+        ),
+    }
+    for source, (title, link, date, body) in entries.items():
+        assert source in source_ids(GPU_MARKET_CATALOG)
+        assert SOURCES[source]["review_category"] == "Competitor news"
+        raw = (f"<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>{date}</pubDate>"
+               f"<description>{body}</description></item></channel></rss>")
+        article, = parse(source, raw.encode())
+        assert article["url"] == link and article["source_updated_at"]
+        assert article["text"].splitlines() == [title, body]

@@ -27,7 +27,10 @@ Set the top-level `source_catalog` field in the runtime configuration before the
 | Value | Sources the collector requests |
 | --- | --- |
 | `"livepeer-7"` (legacy and omitted setting) | Livepeer's forum index, three forum threads, docs index, legacy node releases and a finalized Arbitrum block. |
-| `"ecosystem-25"` (shipped configuration) | The same seven, plus releases for the new Livepeer node, the official blog, 13 competitor feeds and three world technology feeds. |
+| `"ecosystem-25"` | The same seven, plus releases for the new Livepeer node, the official blog, 13 competitor feeds and three world technology feeds. |
+| `"gpu-market-v1"` (shipped configuration) | 31 feeds covering Livepeer, targeted arXiv research, GPU suppliers, company news, independent reporting and GPU market data. |
+
+New Knowledge reviews show dated research papers, competitor news and GPU market findings above the other proposals. Open the article, review what it supports, and choose which findings to send to Opportunity. If a category has no new supported result, the review shows the gap.
 
 The shipped profile uses the wider intake for new cycles. To collect only the seven Livepeer sources, set `"source_catalog": "livepeer-7"`. Existing cycles keep their saved source list. The feed lists include each source's address and item limit. See the [Livepeer feeds](../src/spe_runtime/source_lists/livepeer.json), [competitor feeds](../src/spe_runtime/source_lists/competitors.json) and [world technology feeds](../src/spe_runtime/source_lists/world_technology.json).
 

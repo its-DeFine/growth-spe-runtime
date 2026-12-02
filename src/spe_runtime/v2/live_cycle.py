@@ -25,7 +25,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from ..contracts import canonical, digest
 from ..public_sources import saved_snapshots
-from ..source_catalog import DEFAULT_CATALOG, source_ids
+from ..source_catalog import DEFAULT_CATALOG, GPU_MARKET_CATALOG, source_ids
 from .claim_preview import DESK_RESULTS_NAME, DRAFT_NAME, CycleDeskResults, Draft, SourceCheckCounts, proposal_duplicate_groups
 from .contracts import Pin
 from .hypothesis_check import check_hypotheses
@@ -54,6 +54,7 @@ from .run_report import replace_file, temporal_link
 from .runtime_config import RuntimeConfig, Server, Trust, parse_private_document
 from .source_selection import select_sources
 from .truth_loop import scope_of
+from .world_research import prepare_world_research
 
 COMPLETED_CYCLES = {"approved", "approved research plan", "no new opportunities", "no actionable opportunities"}
 MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
@@ -538,6 +539,8 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
             if owner_review:
                 owner_review.check_cycle(current)
             context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
+            if catalog == GPU_MARKET_CATALOG:
+                prepare_world_research(template, state, current, snapshots, selection, context)
             manifest = knowledge(
                 state,
                 cycle,

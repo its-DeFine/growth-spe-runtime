@@ -135,6 +135,72 @@ class ArticleLinks(HTMLParser):
             self.link = None
 
 
+class DatedBlogCards(HTMLParser):
+    """Akash and Silicon Data link each dated title in a /blog/ article card."""
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+        self.articles = {}
+        self.link = None
+        self.field = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a":
+            href = attrs.get("href") or ""
+            self.link = urljoin(self.base, href) if href.startswith("/blog/") else None
+            self.title = self.summary = self.date = ""
+            self.field = None
+        elif self.link:
+            if tag == "time":
+                self.date = attrs.get("datetime") or ""
+            if tag in {"h3", "p"}:
+                self.field, self.parts = tag, []
+
+    def handle_data(self, data):
+        if self.link and self.field:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if not self.link:
+            return
+        if tag == self.field:
+            value = " ".join("".join(self.parts).split())
+            if tag == "h3":
+                self.title = value
+            elif self.title:
+                self.summary = value
+            elif "•" in value:
+                try:
+                    day = datetime.strptime(value.rsplit("•", 1)[1].strip(), "%b %d, %Y")
+                    self.date = day.replace(tzinfo=UTC).isoformat()
+                except ValueError:
+                    pass
+            self.field = None
+        if tag == "a":
+            if self.title and self.date:
+                self.articles[self.link] = item(self.link, self.link, (self.title + "\n" + self.summary).strip(),
+                                                self.date, date_precision="day")
+            self.link = None
+
+
+def arxiv_papers(raw):
+    """Use the date of the deposited manuscript version, independent of DOI registration."""
+    for row in json.loads(raw)["data"]:
+        attrs = row["attributes"]
+        link = safe_url(attrs["url"])
+        ident = link.removeprefix("https://arxiv.org/abs/")
+        if link == ident or not ident or row["id"].lower() != f"10.48550/arxiv.{ident.lower()}":
+            raise ValueError("DataCite record does not match its arXiv article")
+        submitted = [d["date"] for d in attrs["dates"] if d["dateType"] == "Submitted"]
+        latest = max(submitted, key=datetime.fromisoformat) if submitted else None
+        first = min(submitted, key=datetime.fromisoformat) if submitted else None
+        title = attrs["titles"][0]["title"]
+        abstract = next((d["description"] for d in attrs["descriptions"] if d["descriptionType"] == "Abstract"), "")
+        yield item(ident, link, title + "\n" + abstract, latest, doi=row["id"], first_submitted_at=first)
+
+
 def price_terms(prices, path=()):
     if "usd" in prices:
         quote = f"{' '.join(path)} ${prices['usd']}"
@@ -152,6 +218,12 @@ def project(config, raw):
     url = config["url"]
     if fmt in {"rss", "atom"}:
         yield from feed_items(config, raw)
+    elif fmt == "dated_blog_cards":
+        cards = DatedBlogCards(url)
+        cards.feed(raw.decode())
+        yield from cards.articles.values()
+    elif fmt == "arxiv_datacite":
+        yield from arxiv_papers(raw)
     elif fmt == "github_releases":
         for r in json.loads(raw):
             yield item(

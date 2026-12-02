@@ -80,7 +80,8 @@
     "url": "https://www.coreweave.com/blog/rss.xml",
     "kind": "rss",
     "what_to_watch": "Track GPU capacity and inference service launches.",
-    "max_items": 2
+    "max_items": 2,
+    "review_category": "Competitor news"
   },
   {
     "id": "together",
@@ -88,7 +89,8 @@
     "url": "https://www.together.ai/blog/rss.xml",
     "kind": "rss",
     "what_to_watch": "Compare new open-model inference capabilities.",
-    "max_items": 2
+    "max_items": 2,
+    "review_category": "Competitor news"
   },
   {
     "id": "fal",
@@ -96,7 +98,8 @@
     "url": "https://blog.fal.ai/rss/",
     "kind": "rss",
     "what_to_watch": "Compare image and video generation models and speed.",
-    "max_items": 2
+    "max_items": 2,
+    "review_category": "Competitor news"
   },
   {
     "id": "replicate",
@@ -104,6 +107,26 @@
     "url": "https://replicate.com/blog/rss",
     "kind": "rss",
     "what_to_watch": "Check which model alternatives customers can buy.",
-    "max_items": 2
+    "max_items": 2,
+    "review_category": "Competitor news"
+  },
+  {
+    "id": "akash-news",
+    "desk": "market_competitor",
+    "url": "https://akash.network/blog/",
+    "kind": "html_text",
+    "what_to_watch": "Compare Akash’s published GPU-hour market design, provider incentives and network changes. Company announcements need independent confirmation.",
+    "max_items": 3,
+    "review_category": "Competitor news",
+    "parser": "dated_blog_cards"
+  },
+  {
+    "id": "coreweave-news",
+    "desk": "market_competitor",
+    "url": "https://investors.coreweave.com/rss/pressrelease.aspx",
+    "kind": "rss",
+    "what_to_watch": "Read CoreWeave’s investor disclosures for signed compute agreements, pricing and capacity. Attribute company claims to CoreWeave.",
+    "max_items": 4,
+    "review_category": "Competitor news"
   }
 ]

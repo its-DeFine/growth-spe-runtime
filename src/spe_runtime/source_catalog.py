@@ -7,7 +7,17 @@ from urllib.parse import urlsplit
 PACKAGED = Path(__file__).parent / "source_lists"
 DEFAULT_CATALOG = "livepeer-7"
 ECOSYSTEM_CATALOG = "ecosystem-25"
+GPU_MARKET_CATALOG = "gpu-market-v1"
 LEGACY_SOURCES = ("forum", "docs", "releases", "chain", "forum-demand", "forum-yield", "forum-survey")
+# Order is part of the rights pin recorded by every enrolled cycle.
+ECOSYSTEM_SOURCES = (*LEGACY_SOURCES, "node", "livepeer-blog", "venice", "bittensor", "akash", "ionet",
+                     "render", "aethir", "nosana", "lambda", "runpod", "coreweave", "together", "fal",
+                     "replicate", "hn-inference", "hn-video", "arxiv")
+GPU_MARKET_SOURCES = (
+    *(name for name in ECOSYSTEM_SOURCES if name != "arxiv"),
+    "arxiv-serving", "arxiv-video-serving", "akash-news", "coreweave-news",
+    "silicondata-market", "hpcwire-gpu", "amd-news",
+)
 FILES = {
     "livepeer": "livepeer",
     "competitors": "market_competitor",
@@ -48,5 +58,7 @@ def source_ids(catalog=DEFAULT_CATALOG):
     if catalog == DEFAULT_CATALOG:
         return LEGACY_SOURCES
     if catalog == ECOSYSTEM_CATALOG:
-        return tuple(SOURCES)
+        return ECOSYSTEM_SOURCES
+    if catalog == GPU_MARKET_CATALOG:
+        return GPU_MARKET_SOURCES
     raise ValueError(f"Unknown public source catalog: {catalog}")

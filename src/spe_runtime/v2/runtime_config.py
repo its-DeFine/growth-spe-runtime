@@ -140,7 +140,7 @@ class ReviewSigner(Closed):
 
 
 class RuntimeConfig(Closed):
-    source_catalog: Literal["livepeer-7", "ecosystem-25"] = "livepeer-7"
+    source_catalog: Literal["livepeer-7", "ecosystem-25", "gpu-market-v1"] = "livepeer-7"
     review_signer: ReviewSigner | None = None
     truth: TruthIntakeConfig | None = None
     state_dir: str

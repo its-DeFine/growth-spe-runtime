@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from contextlib import closing
 from dataclasses import replace
 
@@ -36,7 +37,7 @@ from spe_runtime.v2.routes import FINAL_REVIEW_TARGETS, ReviewerOutcome
 
 
 @pytest.fixture
-def knowledge_review(tmp_path, authority):  # noqa: F811
+def knowledge_gate(tmp_path, authority):  # noqa: F811
     now, signer, registry = authority
     state = private_dir(tmp_path / "state")
     manifest = knowledge(state, "research-cycle", [snapshot("releases", now)], ())
@@ -58,14 +59,7 @@ def knowledge_review(tmp_path, authority):  # noqa: F811
     pending = {"workflow": workflow, "run": ctx.workflow_run_id, "admission": key, "subject": subject.model_dump(),
                **state["interrupt_payload"].model_dump(mode="json")}
 
-    def record(packet, *, reject=False):
-        choices = {k: Choice(selected=None if packet else True) for k in review_items(runtime.content, manifest, state)}
-        ballot = ItemReview(subject=subject, choices=choices, research=packet)
-        candidate = None if reject else runtime.content.put(REVIEW_PIN, ballot)
-        if reject:
-            decision, output = "reject", None
-        else:
-            decision, output, _, _ = selection(runtime.content, manifest, state, ballot)
+    def issue(decision, candidate, output):
         unsigned, _ = unsigned_review(path, pending, "test-issuer", "test-public-key", decision,
                                       candidate=candidate, approved_output=output)
         signature = base64.urlsafe_b64encode(signer.sign(signed_message(unsigned))).decode().rstrip("=")
@@ -82,7 +76,117 @@ def knowledge_review(tmp_path, authority):  # noqa: F811
                 runtime.journal.current.reset(token)
         return state
 
+    return runtime, manifest, state, pending, issue
+
+
+@pytest.fixture
+def knowledge_review(knowledge_gate):
+    runtime, manifest, state, _, issue = knowledge_gate
+
+    def record(packet, *, reject=False):
+        choices = {k: Choice(selected=None if packet else True) for k in review_items(runtime.content, manifest, state)}
+        ballot = ItemReview(subject=state["artifact"].pin, choices=choices, research=packet)
+        if reject:
+            return issue("reject", None, None)
+        decision, output, _, _ = selection(runtime.content, manifest, state, ballot)
+        return issue(decision, runtime.content.put(REVIEW_PIN, ballot), output)
+
     return runtime, manifest, record
+
+
+def test_world_research_form_carries_only_selected_articles_to_opportunity(knowledge_gate, monkeypatch):
+    from test_artifact_click import serve
+
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
+    from spe_runtime.v2.interfaces import ProposedFact
+    from spe_runtime.v2.review_form import PendingReview
+
+    runtime, manifest, state, pending, issue = knowledge_gate
+    form = PendingReview(runtime.root / "active.json", runtime, pending, "test-issuer", "test-public-key", (),
+                         artifact_click=True)
+    form.state, form.subject = state, state["artifact"].pin
+    form.items = review_items(runtime.content, manifest, state)
+
+    async def fixture_record(decision, candidate, output):
+        issue(decision, candidate, output)
+
+    form.record = fixture_record
+    rows = [{"category": category, "title": f"Article {n}", "url": f"https://example.org/report/{n}",
+             "date": "2026-12-01", "claim": f"Measured observation {n}.", "relevance": f"Research use {n}.",
+             "limitation": f"Evidence limit {n}."}
+            for n, category in enumerate(("Research papers", "Competitor news", "GPU market"))]
+    old = ProposedFact(statement="Earlier desk claim.", source="citation42 " + rows[0]["url"])
+    old_id = proposal_key(manifest.cycle_id, "livepeer", old)
+    (runtime.state / "claim-review-desk-results.json").write_text(json.dumps({
+        "cycle": manifest.cycle_id, "desk_results": [{"desk": "livepeer", "fact_ids": [], "proposals": [old.model_dump()],
+            "coverage": {"scope": "fixture", "status": "partial", "missing": []}}]}))
+    form.draft_path.write_text(Draft(scope=form.review_scope, cycle=manifest.cycle_id, choices={},
+        desk_choices={old_id: DraftChoice(selected=False, comment="Earlier private note.")}).model_dump_json())
+    path = private_dir(runtime.state / "world-research") / f"{manifest.cycle_id}.json"
+    supplement = {"cycle": manifest.cycle_id, "scope": form.review_scope, "items": [
+        *rows, rows[0], {**rows[0], "title": "Repeated earlier item", "claim": old.statement}]}
+
+    def snapshot(html):
+        return re.search(r'name="research-digest" value="([0-9a-f]+)"', html)[1]
+
+    with serve(form) as client:
+        before = client.get("").raise_for_status().text
+        assert "Earlier Knowledge items" not in before and "Earlier private note." in before
+        path.write_text(json.dumps(supplement))
+        html = client.get("").raise_for_status().text
+        assert "New world research" in html, "The live Knowledge form ignored the world research file"
+        assert snapshot(html) != snapshot(before)
+        earlier = html.index("<details><summary>Earlier Knowledge items")
+        assert html.index("New world research") < earlier < html.index("Source evidence for the fact book")
+        assert html.index("Earlier private note.", earlier) < html.index("Go to the next stage", earlier)
+        assert html.count("Earlier desk claim.") == 1 and "Repeated earlier item" not in html
+        assert html.count('name="desk-note-') == 4
+        data = {"action": "advance", "draft": form.subject.sha256, "research-digest": snapshot(html),
+                f"desk-{old_id}": "no", f"desk-note-{old_id}": "Earlier private note."}
+        for n in range(len(form.items)):
+            data.update({f"keep-{n}": "pending", f"note-{n}": ""})
+        for n, article in enumerate(rows):
+            assert html.index(article["category"]) < earlier
+            block, = [block for block in re.findall(r"<fieldset>.*?</fieldset>", html[:earlier], re.DOTALL)
+                      if f'href="{article["url"]}"' in block]
+            assert all(article[k] in block for k in ("title", "date", "claim", "relevance", "limitation"))
+            key = re.search(r'<select name="desk-([a-f0-9]+)"', block)[1]
+            data.update({f"desk-{key}": ("yes", "no", "pending")[n], f"desk-note-{key}": f"Owner note {n}."})
+        # A change to the limit alone must invalidate every earlier rendered vote.
+        rows[0]["limitation"] = "Revised evidence limit."
+        path.write_text(json.dumps(supplement))
+        stale = client.post("submit", data=data)
+        assert stale.status_code == 400 and "changed" in stale.text and "edition_decision" not in state
+        revised = client.get("").raise_for_status().text
+        assert rows[0]["limitation"] in revised and snapshot(revised) != data["research-digest"]
+        data["research-digest"] = snapshot(revised)
+        assert "Decision recorded" in client.post("submit", data=data).raise_for_status().text
+
+    admitted = opportunity(runtime.content, manifest, state, {})
+    receipt = runtime.content.get(admitted.bundle.world.review, SignedReviewReceipt)
+    ballot = runtime.content.get(receipt.receipt.candidate, ItemReview)
+    assert ballot.research.draft_digest == snapshot(revised) and all(c.selected is None for c in ballot.choices.values())
+    assert {r.source: r.selected for r in ballot.research.rows} == {
+        old.source: False, rows[0]["url"]: True, rows[1]["url"]: False, rows[2]["url"]: None}
+    expected, = [r.model_dump(mode="json", exclude={"selected"}, exclude_none=True)
+                 for r in ballot.research.rows if r.selected is True]
+    assert (expected["headline"], expected["source"], expected["statement"], expected["comment"]) == (
+        rows[0]["title"], rows[0]["url"], rows[0]["claim"], "Owner note 0.")
+    assert all(rows[0][key] in " ".join(expected["source_check"]) for key in ("date", "relevance", "limitation"))
+    assert not admitted.edition.supported_facts
+    seen = []
+
+    def capture(call, route, prompt):
+        payload = json.loads(prompt.split("\n", 1)[1])
+        assert payload["owner_reviewed_research_as_data"] == [expected]
+        seen.append(call.role)
+        return ModelReply(output={"ideas": []}, usage=usage_for(call, route, (100, 2)))
+
+    monkeypatch.setattr(runtime.ledger.adapter, "invoke_route", capture)
+    port = LivePrompts(runtime.ledger.scoped("world-research-test"), admitted, runtime.content)
+    for role in SCOUT_ROLES:
+        port.call(role, _model_request(role, admitted.state()), call_id=role)
+    assert seen == list(SCOUT_ROLES)
 
 
 def research():

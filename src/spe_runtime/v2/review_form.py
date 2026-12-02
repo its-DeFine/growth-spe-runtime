@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from html import escape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.exceptions import TemporalError
@@ -54,7 +55,9 @@ function updateCount() {
 for (const button of form.querySelectorAll('[data-select-proposals]')) {
     button.hidden = false;
     button.addEventListener('click', () => {
-        for (const choice of choices) choice.value = button.dataset.selectProposals;
+        for (const choice of button.closest('section').querySelectorAll('[data-desk-choice]')) {
+            choice.value = button.dataset.selectProposals;
+        }
         updateCount();
     });
 }
@@ -156,7 +159,7 @@ class PendingReview:
         from .research_choices_summary import formal_desk_choices
 
         self.research = formal_desk_choices(self.runtime.state, scope=self.review_scope, cycle=self.admission.cycle_id,
-                                            draft_path=self.draft_path)
+                                            draft_path=self.draft_path, pinned_items=self.items.values())
         self.draft_fields.clear()
         self.draft_notice = ""
         if self.draft_path.is_file():
@@ -173,7 +176,8 @@ class PendingReview:
         message = f"Recorded {decision}. Kept {kept} of {len(choices)} items. {pending} pending."
         if self.research is not None:
             carried = sum(row.selected is True for row in research.rows) if research else 0
-            message += f" Selected {carried} of {len(self.research.rows)} desk proposals for Opportunity."
+            noun = "research items" if self.research.articles is not None else "desk proposals"
+            message += f" Selected {carried} of {len(self.research.rows)} {noun} for Opportunity."
         return message
 
     async def record(self, decision, candidate, output):
@@ -272,31 +276,53 @@ def feedback_buttons(book, notebook):
     return buttons
 
 
+def proposal_controls(row, data, buttons):
+    choice_name, note_name = f"desk-{row.id}", f"desk-note-{row.id}"
+    saved = {True: "yes", False: "no", None: "pending"}[row.selected]
+    return (decision_controls(data.get(choice_name, saved), choice_name, note_name,
+                              data.get(note_name, row.comment), desk=True) + buttons.get(note_name, ""))
+
+
+def world_research_section(research, data, buttons):
+    from .research_choices_summary import WORLD_DESKS
+
+    parts = ['<section><h2>New world research</h2>',
+             ('<p>Choose Yes to send an article and your comment to Opportunity. '
+              'These links were added for this review. The workflow pinned its original source facts earlier.</p>')]
+    for category in WORLD_DESKS:
+        parts.append(f'<h3>{category}</h3>')
+        group = [row for row in research.rows if row.id in research.articles
+                 and research.articles[row.id].category == category]
+        if not group:
+            parts.append('<p>No new article in this category for this review.</p>')
+        for row in group:
+            item = research.articles[row.id]
+            parts.append(f'<fieldset><legend><a href="{escape(item.url, quote=True)}" target="_blank" rel="noreferrer">'
+                         f'{escape(item.title)}</a></legend><p>{escape(urlsplit(item.url).hostname)} · '
+                         f'<time datetime="{item.date}">{item.date}</time></p><p>{escape(item.claim)}</p>'
+                         f'<p><strong>Why it matters</strong> · {escape(item.relevance)}</p>'
+                         f'<p><strong>Limit</strong> · {escape(item.limitation)}</p>'
+                         + proposal_controls(row, data, buttons) + '</fieldset>')
+    parts.append('</section>')
+    return "".join(parts)
+
+
 def research_section(research, data, buttons):
     from .claim_preview import citation_html, desk_name
 
-    parts = [f'<input type="hidden" name="research-digest" value="{research.digest}">',
-             '<h2>Desk proposals for Opportunity</h2>',
+    parts = ['<section><h2>Desk proposals for Opportunity</h2>',
              ('<p>Choose Yes to send a proposal, its source checks, and your feedback to Opportunity as research. '
               'Opportunity receives only the Yes proposals. These choices are separate from the fact book.</p>')]
-    if research.rows:
+    earlier = [row for row in research.rows if row.id not in (research.articles or {})]
+    if earlier:
         parts.append('<button type="button" data-select-proposals="yes" hidden>Select all proposals</button> '
                      '<button type="button" data-select-proposals="no" hidden>Select none</button>')
-    selected = 0
-    for row in research.rows:
-        choice_name, note_name = f"desk-{row.id}", f"desk-note-{row.id}"
-        saved = {True: "yes", False: "no", None: "pending"}[row.selected]
-        value = data.get(choice_name, saved)
-        selected += value == "yes"
+    for row in earlier:
         parts.append(f'<fieldset><legend>{escape(desk_name(row.desk))} desk</legend>'
                      f'<p>{escape(row.statement)}</p><p>Source: {citation_html(row.source)}</p>')
         parts.extend(f'<p><strong>Check against source:</strong> {escape(note)}</p>' for note in row.source_check)
-        parts.append(decision_controls(value, choice_name, note_name, data.get(note_name, row.comment), desk=True))
-        parts.append(buttons.get(note_name, ""))
-        parts.append('</fieldset>')
-    parts.append(f'<p><output id="research-count">{selected}</output> of {len(research.rows)} desk proposals '
-                 'will go to Opportunity. With zero selected, Opportunity receives no desk proposals.</p>')
-    parts.append(f'<script>{COUNT_SCRIPT}</script>')
+        parts.append(proposal_controls(row, data, buttons) + '</fieldset>')
+    parts.append('</section>')
     return "".join(parts)
 
 
@@ -304,17 +330,28 @@ def review_page(book, data=None, error="", notice=""):
     data = book.draft_fields if data is None else data
     stage = book.admission.kind
     parts = ['<form method="post" action="submit">']
+    pinned = f'<input type="hidden" name="draft" value="{book.subject.sha256}">'
+    parts.append(pinned)
+    if error:
+        parts.append(f'<p role="alert">{escape(error)}</p>')
+    if notice:
+        parts.append(f'<p role="status">{escape(notice)}</p>')
     buttons = {}
     if book.research is not None:
+        parts.append(f'<input type="hidden" name="research-digest" value="{book.research.digest}">')
         try:
             notebook = Notebook(book.runtime.state, book.review_scope).read()
         except (OSError, ValueError):
-            parts.append('<p>Feedback sharing is unavailable. You can still review and submit your choices.</p>')
+            sharing = '<p>Feedback sharing is unavailable. You can still review and submit your choices.</p>'
         else:
             buttons = feedback_buttons(book, notebook)
-            parts.append('<p>To teach future scouts what to look for, share a comment beside its item. '
-                         'Scouts receive that comment and its desk label or “Source fact.” '
-                         'Sharing works with Yes, No or Pending. You can withdraw shared comments in Source updates.</p>')
+            sharing = ('<p>To teach future scouts what to look for, share a comment beside its item. '
+                       'Scouts receive that comment and its desk label or “Source fact.” '
+                       'Sharing works with Yes, No or Pending. You can withdraw shared comments in Source updates.</p>')
+        if book.research.articles is not None:
+            parts.append(world_research_section(book.research, data, buttons))
+            parts.append('<details><summary>Earlier Knowledge items</summary>')
+        parts.append(sharing)
         parts.append("<h2>Source evidence for the fact book</h2>"
                      "<p>Choose Yes to accept a fact, No to decline it, or Pending to leave it for later.</p>")
     elif stage != "plan":
@@ -322,12 +359,6 @@ def review_page(book, data=None, error="", notice=""):
                      "Only Yes items pass to the next stage. You can add feedback to any item.</p>")
     if book.draft_notice:
         parts.append(f"<p>{escape(book.draft_notice)}</p>")
-    pinned = f'<input type="hidden" name="draft" value="{book.subject.sha256}">'
-    parts.append(pinned)
-    if error:
-        parts.append(f'<p role="alert">{escape(error)}</p>')
-    if notice:
-        parts.append(f'<p role="status">{escape(notice)}</p>')
     parts.append(f'<p>Awaiting your decision · {escape(book.admission.kind.title())} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
     if getattr(book.admission, "discovery_evidence", None) is not None:
         packet = DiscoveryEvidence.for_admission(book.runtime.content, book.admission)
@@ -384,6 +415,14 @@ def review_page(book, data=None, error="", notice=""):
             if not book.items:
                 parts.append("<p>There are no new or changed source facts.</p>")
             parts.append(research_section(book.research, data, buttons))
+            noun = "desk proposals"
+            if book.research.articles is not None:
+                parts.append('</details>')
+                noun = "research items"
+            selected = sum(data.get(f"desk-{r.id}", "yes" if r.selected else "") == "yes" for r in book.research.rows)
+            parts.append(f'<p><output id="research-count">{selected}</output> of {len(book.research.rows)} {noun} '
+                         f'will go to Opportunity. With zero selected, Opportunity receives no {noun}.</p>')
+            parts.append(f'<script>{COUNT_SCRIPT}</script>')
         meaning = {
             "knowledge": "Continue signs your fact-book decisions and your desk-proposal choices together.",
             "opportunity": "Continue to Plan with the opportunities you accepted. "
@@ -391,6 +430,8 @@ def review_page(book, data=None, error="", notice=""):
             "plan": "Finish review approves this whole private plan. Approval records the plan without funding "
                     "or carrying out its actions.",
         }
+        if book.research is not None and book.research.articles is not None:
+            meaning["knowledge"] = "Continue signs your fact-book decisions and research choices together."
         advance = "Finish review" if stage == "plan" else "Go to the next stage"
         parts.append(f'<p>{meaning[stage]}</p><button name="action" value="advance">{advance}</button></form>')
         parts.append(f'<form method="post" action="submit">{pinned}'
@@ -436,7 +477,9 @@ def read_research(book, fields):
         comment = fields.pop(f"desk-note-{row.id}", None)
         if value not in CHOICES or comment is None:
             raise ValueError("The form is missing a desk proposal choice or feedback field. Reload the review.")
+        article = (book.research.articles or {}).get(row.id)
         rows.append(ResearchRow(id=row.id, selected=CHOICES[value], comment=comment.strip(),
+                                headline=article.title if article else None,
                                 statement=row.statement, source=row.source, source_check=row.source_check))
     if not rows:
         return None

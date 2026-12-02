@@ -24,5 +24,53 @@
     "kind": "rss",
     "what_to_watch": "Review computer vision research for relevant video pipeline improvements.",
     "max_items": 3
+  },
+  {
+    "id": "arxiv-serving",
+    "desk": "world_technology",
+    "url": "https://api.datacite.org/dois?prefix=10.48550&query=titles.title%3A%28serving%20OR%20inference%29%20AND%20descriptions.description%3A%28GPU%20OR%20GPUs%29%20AND%20descriptions.description%3A%28latency%20OR%20throughput%29&sort=-created&page%5Bsize%5D=4&fields%5Bdois%5D=titles%2Cdescriptions%2Cdates%2Curl",
+    "kind": "json",
+    "what_to_watch": "Read the authors’ arXiv preprints on GPU inference and serving through their DataCite registrations. Check hardware, workload, latency and throughput before using a benchmark.",
+    "max_items": 4,
+    "review_category": "Research papers",
+    "parser": "arxiv_datacite"
+  },
+  {
+    "id": "arxiv-video-serving",
+    "desk": "world_technology",
+    "url": "https://api.datacite.org/dois?prefix=10.48550&query=titles.title%3Avideo%20AND%20descriptions.description%3A%28GPU%20OR%20GPUs%29%20AND%20descriptions.description%3A%28inference%20OR%20serving%29%20AND%20descriptions.description%3A%28latency%20OR%20throughput%29%20NOT%20titles.title%3A%28training%20OR%20backpropagation%29&sort=-created&page%5Bsize%5D=4&fields%5Bdois%5D=titles%2Cdescriptions%2Cdates%2Curl",
+    "kind": "json",
+    "what_to_watch": "Check measured GPU latency and throughput for video inference and serving in the authors’ arXiv preprints. Keep generation and video understanding workloads distinct.",
+    "max_items": 4,
+    "review_category": "Research papers",
+    "parser": "arxiv_datacite"
+  },
+  {
+    "id": "silicondata-market",
+    "desk": "world_technology",
+    "url": "https://www.silicondata.com/blog",
+    "kind": "html_text",
+    "what_to_watch": "Use Silicon Data’s own rental benchmarks and research to compare GPU models, contract terms and dates. Attribute index measurements to Silicon Data.",
+    "max_items": 4,
+    "review_category": "GPU market",
+    "parser": "dated_blog_cards"
+  },
+  {
+    "id": "hpcwire-gpu",
+    "desk": "world_technology",
+    "url": "https://www.hpcwire.com/feed/?s=GPU&post_type=post",
+    "kind": "rss",
+    "what_to_watch": "Read HPCwire newsroom coverage and signed commentary about GPU businesses and capacity. The feed selects editorial posts and excludes its off-the-wire press release channel.",
+    "max_items": 3,
+    "review_category": "GPU market"
+  },
+  {
+    "id": "amd-news",
+    "desk": "world_technology",
+    "url": "https://ir.amd.com/news-events/press-releases/rss",
+    "kind": "rss",
+    "what_to_watch": "Check AMD’s dated disclosures for accelerator supply and cloud deployments. Distinguish announced availability from delivered capacity.",
+    "max_items": 3,
+    "review_category": "GPU market"
   }
 ]

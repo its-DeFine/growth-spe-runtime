@@ -265,6 +265,41 @@ def test_knowledge_form_signs_each_displayed_desk_choice_and_refuses_a_changed_s
         assert book.draft_path.read_bytes() == before
 
 
+def test_world_research_empty_duplicate_and_invalid_files_on_the_artifact_form(book):
+    from spe_runtime.contracts import digest
+
+    path = private_dir(book.runtime.state / "world-research") / "cycle.json"
+    article = {"category": "Research papers", "title": "Repeat of a pinned fact", "date": "2026-11-28",
+               "url": "https://example.org/v1", "claim": "version 1", "relevance": "Version check.",
+               "limitation": "No usage measurement."}
+    packet = {"cycle": "cycle", "scope": book.review_scope, "items": []}
+    with serve(book) as client:
+        before = client.get("").raise_for_status().text
+        legacy_digest = digest([book.review_scope, "cycle", json.loads(book.draft_path.read_bytes()), []])
+        assert f'name="research-digest" value="{legacy_digest}"' in before
+        data = {"action": "advance", "draft": book.subject.sha256, "research-digest": legacy_digest,
+                "keep-0": "no", "note-0": "Check date"}
+        for articles in ([], [article]):
+            path.write_text(json.dumps({**packet, "items": articles}))
+            html = client.get("").raise_for_status().text
+            assert html.count("No new article in this category") == 3 and 'name="desk-note-' not in html
+            assert "Repeat of a pinned fact" not in html
+            assert '<details><summary>Earlier Knowledge items' in html and "Check date" in html
+            stale = client.post("submit", data=data)
+            assert stale.status_code == 400 and "changed" in stale.text
+        for changes in ({"scope": "c" * 64}, {"scope": None}, {"cycle": "different"},
+                        {"items": [{**article, "category": "Unknown"}]}, {"items": [{**article, "date": "last week"}]},
+                        {"items": [{**article, "url": "https://localhost/internal"}]},
+                        {"items": [{**article, "url": "javascript:alert(1)"}]},
+                        {"items": [{**article, "limitation": " "}]},
+                        {"items": [{k: v for k, v in article.items() if k != "relevance"}]}):
+            path.write_text(json.dumps({**packet, **changes}))
+            for response in (client.get(""), client.post("submit", data=data)):
+                assert response.status_code == 400 and "Reload Knowledge review" in response.text
+        book.record.assert_not_awaited()
+        book.submit.assert_not_awaited()
+
+
 def test_share_one_form_comment_for_future_scouts_without_deciding_the_item(book):
     from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
     from spe_runtime.v2.interfaces import ProposedFact

@@ -1,5 +1,5 @@
 {
-  "source_catalog": "ecosystem-25",
+  "source_catalog": "gpu-market-v1",
   "state_dir": "state",
   "server": {
     "address": "127.0.0.1:7233",
