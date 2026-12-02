@@ -31,6 +31,13 @@ def environment(ref: str) -> str:
 class ProviderRoute(Closed):
     transport: Literal["codex", "claude", "openai", "anthropic", "compatible"]
     model: ID
+    # Omit unset Codex options from saved route fingerprints so existing calls can resume.
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    service_tier: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     max_input_bytes: Positive
     max_input_tokens: Positive
     max_output_tokens: Positive
@@ -50,6 +57,8 @@ class ProviderRoute(Closed):
 
     @model_validator(mode="after")
     def check_transport(self):
+        if self.transport != "codex" and (self.reasoning_effort is not None or self.service_tier is not None):
+            raise ValueError("reasoning_effort and service_tier require the Codex transport")
         if self.transport in ("codex", "claude"):
             if self.endpoint_ref or self.credential_ref:
                 raise ValueError("subscription CLIs use the provisioned local login")
@@ -85,9 +94,12 @@ class RouteSlots(Closed):
 class ModelRouting(Closed):
     providers: dict[ID, ProviderRoute]
     roles: dict[ID, RouteSlots]
+    shared_provider: ID | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_routes(self):
+        if self.shared_provider is not None and self.shared_provider not in self.providers:
+            raise ValueError(f"unknown shared_provider: {self.shared_provider}")
         for role, slots in self.roles.items():
             ROLE_TABLE.spec(role)
             for name in (slots.primary, slots.fallback):
@@ -98,7 +110,10 @@ class ModelRouting(Closed):
     def route(self, role: str, slot: Slot) -> ProviderRoute:
         ROLE_TABLE.spec(role)
         slots = self.roles.get(role)
-        target = getattr(slots, slot) if slots else None
+        if slots and self.shared_provider is not None:
+            target = self.shared_provider if slot == "primary" else None
+        else:
+            target = getattr(slots, slot, None)
         if target is None:
             raise AdapterNotConfigured(f"no configured route for {role}/{slot}")
         return self.providers[target]
@@ -144,7 +159,12 @@ class RoutedAdapter:
             args = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
                     "--ephemeral", "--ignore-user-config", "--ignore-rules",
                     "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
-                    "--disable", "plugins", "-c", 'web_search="disabled"', "-m", route.model, "-"]
+                    "--disable", "plugins", "-c", 'web_search="disabled"']
+            if route.reasoning_effort is not None:
+                args.extend(["-c", f"model_reasoning_effort={json.dumps(route.reasoning_effort)}"])
+            if route.service_tier is not None:
+                args.extend(["-c", f"service_tier={json.dumps(route.service_tier)}"])
+            args.extend(["-m", route.model, "-"])
         else:
             args = ["claude", "-p", "--output-format", "json", "--model", route.model,
                     "--tools", "", "--no-session-persistence", "--setting-sources", "",

@@ -1,0 +1,79 @@
+[
+  {
+    "id": "forum",
+    "desk": "livepeer",
+    "url": "https://forum.livepeer.org/latest.json",
+    "kind": "json",
+    "what_to_watch": "Look for new operator questions and active network proposals.",
+    "max_items": 30,
+    "parser": "forum_topics"
+  },
+  {
+    "id": "docs",
+    "desk": "livepeer",
+    "url": "https://docs.livepeer.org/llms.txt",
+    "kind": "html_text",
+    "what_to_watch": "Check gateway, transcoding and inference setup instructions.",
+    "max_items": 1,
+    "parser": "docs_index"
+  },
+  {
+    "id": "releases",
+    "desk": "livepeer",
+    "url": "https://api.github.com/repos/livepeer/go-livepeer/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Check legacy node compatibility and the migration to livepeer/node.",
+    "max_items": 3
+  },
+  {
+    "id": "chain",
+    "desk": "livepeer",
+    "url": "https://arbitrum-one-rpc.publicnode.com",
+    "kind": "jsonrpc",
+    "what_to_watch": "Check the finalized Arbitrum block used as chain context.",
+    "max_items": 1
+  },
+  {
+    "id": "forum-demand",
+    "desk": "livepeer",
+    "url": "https://forum.livepeer.org/t/3386.json",
+    "kind": "json",
+    "what_to_watch": "Check whether operators report new paid workloads.",
+    "max_items": 20,
+    "parser": "forum_posts"
+  },
+  {
+    "id": "forum-yield",
+    "desk": "livepeer",
+    "url": "https://forum.livepeer.org/t/3396.json",
+    "kind": "json",
+    "what_to_watch": "Review new yield assumptions and operator responses.",
+    "max_items": 20,
+    "parser": "forum_posts"
+  },
+  {
+    "id": "forum-survey",
+    "desk": "livepeer",
+    "url": "https://forum.livepeer.org/t/3397.json",
+    "kind": "json",
+    "what_to_watch": "Check operator survey feedback before changing service capacity.",
+    "max_items": 20,
+    "parser": "forum_posts"
+  },
+  {
+    "id": "node",
+    "desk": "livepeer",
+    "url": "https://api.github.com/repos/livepeer/node/releases?per_page=3",
+    "kind": "github_releases",
+    "what_to_watch": "Check node upgrades for required flags, fixes and migration steps.",
+    "max_items": 3
+  },
+  {
+    "id": "livepeer-blog",
+    "desk": "livepeer",
+    "url": "https://livepeer.org/blog/feed.xml",
+    "kind": "atom",
+    "what_to_watch": "Check product transitions that affect gateways and node operators.",
+    "max_items": 3
+  }
+]

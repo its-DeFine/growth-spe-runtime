@@ -58,7 +58,8 @@ def test_two_public_fetches_of_same_record_add_zero_facts(tmp_path):
     from spe_runtime.contracts import SourcePolicy
     from spe_runtime.public_sources import PublicCollector
     from spe_runtime.store import Store
-    from spe_runtime.v2.item_review import Choice, ItemReview, review_items, selection
+    from spe_runtime.v2.interfaces import ScoutIdea
+    from spe_runtime.v2.item_review import Choice, ItemReview, opportunity_links, review_items, selection
     from spe_runtime.v2.knowledge_edition import EditionSealNode
     from spe_runtime.v2.live_inputs import knowledge
     from spe_runtime.v2.qualified_worker import edition_content, private_dir
@@ -94,12 +95,27 @@ def test_two_public_fetches_of_same_record_add_zero_facts(tmp_path):
                 assert expected in (report / "report.md").read_text()
                 if i == 2:
                     item, = review_items(content, admitted, result).values()
+                    import pytest
+                    pending = ItemReview(subject=parent, choices={item.id: Choice(selected=None)})
+                    with pytest.raises(ValueError, match="at least one"):
+                        selection(content, admitted, result, pending)
                     approved = ItemReview(subject=parent, choices={item.id: Choice(selected=True, comment="Good date.")})
                     assert selection(content, admitted, result, approved)[:2] == ("approve", parent)
                     ballot = approved.model_copy(update={"choices": {
                         item.id: Choice(selected=False, comment="Keep the previous value.")}})
+                    commented = selection(content, admitted, result, ballot)
+                    assert commented[3][0]["note"] == "Keep the previous value."
+                    ballot = ItemReview(subject=parent, choices={item.id: Choice(selected=False)})
                     action, parent, _, feedback = selection(content, admitted, result, ballot)
                     assert action == "change"
+                    assert parent == commented[1]
+                    assert feedback == [{**commented[3][0], "note": ""}]
+                    assert item.source_links == (("docs/llms-index", "https://docs.livepeer.org/llms.txt"),)
+                    fact, = admitted.source_facts
+                    cited = content.put("fact", fact).model_copy(update={"id": fact.fact_id})
+                    scout = ScoutIdea(idea=pin("check-docs"), world_digest=parent.sha256, evidence=(cited,))
+                    assert opportunity_links(content, (cited,), scout, {}) == item.source_links
+                    assert opportunity_links(content, (), scout, {}) == ()
                     rejected = frozenset(r["key"] for r in feedback)
                     facts = [content.get(ref, Fact) for ref in content.get(parent, EditionDraft).facts]
                     assert next(f for f in facts if f.slot == item.slot).value.endswith("version one")

@@ -114,11 +114,17 @@ CHARTER_SLOTS: tuple[str, ...] = ("spe.charter.goal", "spe.charter.priority", "s
 
 
 # ---------------------------------------------------------------- records
+class TreasuryTerms(Closed):
+    unit: Literal["USD", "USDC"]
+    until: Time
+
+
 class Claim(Closed):
     model: Model
     slot: ID
     value: str | list[str] | dict[str, str] | None
     as_of: Time
+    treasury: TreasuryTerms | None = Field(default=None, exclude_if=lambda value: value is None)
     supersedes: ID | None = None
 
 
@@ -172,6 +178,7 @@ class Fact(Closed):
     slot: ID
     value: str | list[str] | dict[str, str] | None
     as_of: Time
+    treasury: TreasuryTerms | None = Field(default=None, exclude_if=lambda value: value is None)
     status: Literal["supported", "disputed", "unknown", "retracted", "expired"] = "supported"
     provenance: Provenance
     source_pin: Hash | None = None
@@ -333,7 +340,16 @@ def _value_fits(value: object, value_type: str) -> bool:
             return False
         if set(value) == {"retract"}:
             return bool(value["retract"].strip())
-        if not value.get("statement", "").strip() or set(value) - {"statement", "source", "expires_at", "proposal"}:
+        if "basis" in value and (value["basis"] != "owner_premise"
+                                 or set(value) - {"statement", "source", "basis", "expires_at"}):
+            return False
+        if "available_owner" in value or "total_usd" in value:
+            if (not value.get("available_owner", "").strip() or not value.get("expires_at")
+                    or not _value_fits(value.get("total_usd"), "decimal") or Decimal(value["total_usd"]) < 0):
+                return False
+        if not value.get("statement", "").strip() or set(value) - {
+            "statement", "source", "expires_at", "proposal", "available_owner", "total_usd", "basis"
+        }:
             return False
         if "expires_at" in value:
             try:
@@ -394,6 +410,11 @@ def check_statement(
             continue
         if not spec.operator_allowed:
             codes.add("slot_not_operator_writable")
+        if claim.treasury and (
+            {"spe.treasury.balance": "USDC", "spe.budget.approved": "USD"}.get(claim.slot) != claim.treasury.unit
+            or claim.treasury.until <= claim.as_of
+        ):
+            codes.add("value_type_invalid")
         if not _value_fits(claim.value, spec.value_type):
             codes.add("value_type_invalid")
         if is_truth(claim):
@@ -421,6 +442,7 @@ def take_in(statement: OperatorStatement, *, receipt_digest: str) -> tuple[tuple
             slot=c.slot,
             value=c.value,
             as_of=c.as_of,
+            treasury=c.treasury,
             provenance="operator_stated",
             status="retracted" if is_truth(c) and c.supersedes else "supported",
             statement_id=statement.statement_id,
@@ -630,6 +652,12 @@ class StatementInbox:
 
     def __init__(self, inbox: Path) -> None:
         self.inbox = inbox
+
+    def get(self, statement_id: str) -> OperatorStatement | None:
+        try:
+            return OperatorStatement.model_validate_json(_read_inbox_file(_file_for(self.inbox, statement_id)))
+        except FileNotFoundError:
+            return None
 
     def file_bodies(self) -> Iterable[tuple[str, bytes | None]]:
         """Read each listed file independently; expose only an opaque filename ID."""

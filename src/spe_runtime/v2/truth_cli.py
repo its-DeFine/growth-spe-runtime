@@ -5,12 +5,15 @@ import json
 import os
 from contextlib import closing
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from uuid import uuid4
 
 from .factbook_intake import FactBookForm
 from .knowledge_edition import EditionDraft
+from .live_inputs import knowledge
 from .native_worker import ActivityJournal
-from .operator_intake import Fact, OperatorStatement, StatementInbox, is_truth, truth_is_current
+from .operator_intake import Fact, OperatorStatement, StatementInbox, binding_of, is_truth, truth_is_current
 from .qualified_worker import KnowledgeAdmission, edition_content, load_admission, private_dir
 from .runtime_config import RuntimeConfig
 from .truth_loop import TruthLoop, scope_of
@@ -34,9 +37,62 @@ def target_view(book, state, loop, scope, key, now):
     raise ValueError("Unknown truth ID in the selected edition and inbox.")
 
 
+def submit_charter(book, args, now):
+    if args.command == "priority":
+        ordered = args.goal_ids
+        if len(set(ordered)) != len(ordered):
+            raise ValueError("Each goal can appear only once in a priority list.")
+        known = {goal.id for goal in book.charter.goals}
+        loop = TruthLoop(ActivityJournal(book.journal_path))
+        for row in StatementInbox(book.inbox).raw_entries():
+            record = row.statement
+            if record and record.operator == book.operator and record.kind == "goal_or_limit":
+                for claim in record.claims:
+                    if claim.slot == "spe.charter.goal" and loop.submission_time(
+                        binding_of(record), record.mark, book.admission.policy
+                    ):
+                        known.add(claim.value["id"])
+        if missing := set(ordered) - known:
+            raise ValueError("Unknown goal IDs: " + ", ".join(sorted(missing)))
+        slot, value, words = "spe.charter.priority", ordered, "Priority order: " + ", ".join(ordered)
+    else:
+        goal = args.command == "goal"
+        item_id = args.id or ("G-" if goal else "R-") + uuid4().hex[:12]
+        words = args.statement.strip()
+        slot = "spe.charter.goal" if goal else "spe.charter.red_line"
+        value = {"id": item_id, "words": words,
+                 ("success_measure" if goal else "check"): (args.measure if goal else args.check).strip()}
+    draft = {"statement_id": str(uuid4()), "operator": book.operator, "kind": "goal_or_limit",
+             "text": words, "claims": [{"model": "spe", "slot": slot, "value": value, "as_of": now.isoformat()}]}
+    record = book.sign_draft(draft, now, channel="local_command")
+    book.submit(record, datetime.now(UTC))
+    return value["id"] if isinstance(value, dict) else record.statement_id + "#0"
+
+
+def operator_admission(config, state, *, selected=None, before_first=False, collect_only=False):
+    settings = config.truth
+    if settings is None:
+        raise ValueError("Configure the truth inbox and operator signer in the runtime config.")
+    candidates = [manifest for pin in config.admissions if not selected or pin == selected
+                  if isinstance(manifest := load_admission(state, pin), KnowledgeAdmission)
+                  and settings.operator in manifest.operators]
+    if not config.admissions and not selected and config.server.auth == "local-dev" and before_first:
+        current = state / "current.json"
+        if current.is_file() and (not collect_only or json.loads(current.read_bytes()).get("stages")):
+            raise ValueError("A cycle already exists. Use its active.json for operator intake.")
+        # Collection alone has no pinned admission. Use the first cycle's normal operator policy.
+        return knowledge(state, "operator-intake", [], (settings.operator,))
+    if len(candidates) != 1:
+        raise ValueError("Choose one configured Knowledge admission with --admission.")
+    return candidates[0]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="spe-truth", description=__doc__)
-    parser.add_argument("--config", type=Path, default=os.getenv("SPE_TRUTH_CONFIG", "runtime.json"))
+    base = Path(os.environ.get("SPE_RUNTIME_CONFIG", "runtime.json"))
+    if os.environ.get("SPE_RUNTIME_CONFIG") and base.with_name("active.json").is_file():
+        base = base.with_name("active.json")
+    parser.add_argument("--config", type=Path, default=os.getenv("SPE_TRUTH_CONFIG", str(base)))
     parser.add_argument("--admission", default=os.getenv("SPE_TRUTH_ADMISSION"),
                         help="Knowledge admission digest when several are configured")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -44,7 +100,19 @@ def main(argv=None):
     add.add_argument("statement")
     add.add_argument("--view", required=True, choices=["world", "livepeer", "spe"])
     add.add_argument("--source", default="")
+    add.add_argument("--available-owner", help="Person or team available to deliver this signed offer")
+    add.add_argument("--total-usd", help="Quoted total USD for this offer; also give its owner and expiry")
     add.add_argument("--expires", default="", metavar="7d")
+    for name, field in (("goal", "measure"), ("redline", "check")):
+        group = sub.add_parser(name).add_subparsers(dest="action", required=True)
+        item = group.add_parser("add")
+        item.add_argument("statement")
+        item.add_argument("--" + field, required=True)
+        item.add_argument("--id", help="Stable charter ID. A new ID is printed if omitted.")
+    budget = sub.add_parser("budget").add_subparsers(dest="action", required=True).add_parser("set")
+    budget.add_argument("amount", help="Owner-approved planning ceiling in USD")
+    budget.add_argument("--until", required=True, help="Expiry as a UTC timestamp")
+    sub.add_parser("priority").add_argument("goal_ids", nargs="+")
     sub.add_parser("retract").add_argument("id")
     sub.add_parser("proposals", help="List pending agent proposals as JSON")
     sub.add_parser("approve").add_argument("id")
@@ -69,25 +137,40 @@ def main(argv=None):
             return 0
 
         settings = config.truth
-        if settings is None:
-            raise ValueError("Configure the truth inbox and operator signer in the runtime config.")
-        candidates = [(pin, manifest) for pin in config.admissions if not args.admission or pin == args.admission
-                      if isinstance(manifest := load_admission(state, pin), KnowledgeAdmission)
-                      and settings.operator in manifest.operators]
-        if len(candidates) != 1:
-            raise ValueError("Choose one configured Knowledge admission with --admission.")
-        pin, manifest = candidates[0]
+        manifest = operator_admission(
+            config, state, selected=args.admission, collect_only=args.command == "retract",
+            before_first=args.command in {"add", "goal", "budget", "redline", "priority", "retract"},
+        )
         scope = scope_of(config.server.namespace, manifest.context)
         if args.command == "proposals":
             print(json.dumps(loop.proposals(scope), indent=2, ensure_ascii=False))
         elif args.command == "reject":
             print(loop.decide(scope, args.id, "rejected", reason=args.reason))
         else:
-            book = FactBookForm.open(args.config, pin, root / settings.inbox, settings.operator,
-                                     settings.key_id, settings.sign_with)
+            book = FactBookForm.from_admission(root, config, manifest, root / settings.inbox, settings.operator,
+                                               settings.key_id, settings.sign_with)
             now = datetime.now(UTC)
             if args.command == "approve":
                 print(loop.decide(scope, args.id, "approved", book=book))
+            elif args.command == "budget":
+                try:
+                    amount = Decimal(args.amount)
+                except InvalidOperation:
+                    raise ValueError("Enter a nonnegative USD amount.") from None
+                if not amount.is_finite() or amount < 0:
+                    raise ValueError("Enter a nonnegative USD amount.")
+                until = datetime.fromisoformat(args.until)
+                if until.utcoffset() != now.utcoffset() or until <= now:
+                    raise ValueError("Enter a future expiry in UTC.")
+                draft = {"statement_id": str(uuid4()), "operator": book.operator, "kind": "fact",
+                         "text": f"Approved planning ceiling: {args.amount} USD through {until.isoformat()}",
+                         "claims": [{"model": "spe", "slot": "spe.budget.approved", "value": args.amount,
+                                     "as_of": now.isoformat(), "treasury": {"unit": "USD", "until": until.isoformat()}}]}
+                record = book.sign_draft(draft, now, channel="local_command")
+                book.submit(record, datetime.now(UTC))
+                print(record.statement_id + "#0")
+            elif args.command in {"goal", "priority", "redline"}:
+                print(submit_charter(book, args, now))
             else:
                 if args.command == "retract":
                     target = args.id if "#" in args.id else args.id + "#0"
@@ -95,7 +178,8 @@ def main(argv=None):
                               "view": target_view(book, state, loop, scope, target, now)}
                 else:
                     fields = {"kind": "truth", "view": args.view, "statement": args.statement,
-                              "source": args.source, "expires": args.expires}
+                              "source": args.source, "expires": args.expires,
+                              "available_owner": args.available_owner, "total_usd": args.total_usd}
                 record = book.preview(fields, now, channel="local_command")
                 book.submit(record, datetime.now(UTC))
                 print(target if args.command == "retract" else record.statement_id + "#0")

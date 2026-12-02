@@ -123,10 +123,11 @@ class EditionDraft(Closed):
     desk_results: tuple[DeskResult, ...] = ()
     desk_failures: tuple[Failure, ...] = ()
     revision_findings: tuple[ReviewerFinding, ...] = ()
+    pending_update: Pin | None = None
 
     def wire(self) -> dict:
         body = self.model_dump(mode="json", by_alias=True)
-        for key in ("desk_results", "desk_failures", "revision_findings"):
+        for key in ("desk_results", "desk_failures", "revision_findings", "pending_update"):
             if not body[key]:
                 del body[key]
         return body
@@ -369,6 +370,7 @@ def reconcile(
     *,
     source_identity: Callable[[Fact], str] = lambda fact: fact.source_pin,
     outcome_facts: tuple[Fact, ...] = (),
+    pending: tuple[FactReason, ...] = (),
     cutoff: datetime | None = None,
 ) -> tuple[tuple[Fact, ...], UpdateRecord, tuple[OperatorQuestion, ...]]:
     old = _index(before)
@@ -385,6 +387,18 @@ def reconcile(
             return
         facts[fact.fact_id] = fact
         causes.setdefault(fact.fact_id, set()).add(source)
+
+    if pending:
+        fresh = {(f.slot, source_identity(f)) for f in incoming}
+        for change in pending:
+            fact = change.after
+            if old.get(fact.fact_id) != change.before or (cutoff and fact.as_of > cutoff):
+                continue
+            if fact.provenance == "sourced" and (fact.slot, source_identity(fact)) in fresh:
+                continue
+            facts[fact.fact_id] = fact
+            causes.setdefault(fact.fact_id, set()).update(change.inputs)
+            inputs.update(change.inputs)
 
     seen = set()
     live_records = {}
@@ -446,7 +460,9 @@ def reconcile(
 
     if cutoff is not None:
         for key, fact in facts.items():
-            if is_truth(fact) and fact.status == "supported" and not truth_is_current(fact, cutoff):
+            expired = ((is_truth(fact) and not truth_is_current(fact, cutoff))
+                       or (fact.treasury and cutoff >= fact.treasury.until))
+            if fact.status == "supported" and expired:
                 facts[key] = fact.model_copy(update={"status": "expired"})
                 inputs.add(fact.statement_id)
                 causes.setdefault(key, set()).add(fact.statement_id)
@@ -506,7 +522,8 @@ class CoverageTable(Closed):
     rows: tuple[SlotCoverage, ...]
 
 
-def narrow_edition(content: EditionContent, draft: EditionDraft, keep: set[str], cutoff: datetime):
+def narrow_edition(content: EditionContent, draft: EditionDraft, keep: set[str], cutoff: datetime,
+                   *, pending: frozenset[str] = frozenset()):
     """Apply only the selected delta to its actual parent. Keep immutable evidence intact."""
     update = content.get(draft.update_record, UpdateRecord)
     parent = content.get(draft.parent, EditionDraft)
@@ -520,6 +537,12 @@ def narrow_edition(content: EditionContent, draft: EditionDraft, keep: set[str],
     inputs = tuple(sorted({source for c in changes for source in c.inputs}))
     narrowed = update.model_copy(update={"changes": changes, "new_inputs": inputs})
     validate_update(draft.parent, before, after, narrowed)
+    pending_update = None
+    if pending:
+        remaining = tuple(c for c in update.changes if c.fact_id in pending)
+        pending_update = content.put("pending-update", update.model_copy(update={
+            "changes": remaining, "new_inputs": tuple(sorted({s for c in remaining for s in c.inputs})),
+        }))
 
     # "accepted" records verified intake and protects statement IDs against replay.
     # The facts in this edition determine which of those claims the owner kept.
@@ -538,6 +561,7 @@ def narrow_edition(content: EditionContent, draft: EditionDraft, keep: set[str],
         "catalogue": content.put(catalogue.version, catalogue),
         "coverage": content.put("coverage", CoverageTable(rows=coverage)),
         "update_record": content.put("update-record", narrowed),
+        "pending_update": pending_update,
         "desk_results": tuple(row.model_copy(update={"fact_ids": tuple(i for i in row.fact_ids if i in facts)})
                               for row in draft.desk_results),
     })
@@ -589,6 +613,7 @@ class EditionSealNode:
             accepted_pins = tuple(dict.fromkeys((*parent.accepted, *new_pins)))
             accepted = tuple(self.content.get(pin, Intake) for pin in accepted_pins)
             incoming = checked_source_facts(self.source_facts(state), cutoff=context.cutoff)
+            pending = self.content.get(parent.pending_update, UpdateRecord).changes if parent.pending_update else ()
 
             def source_identity(fact):
                 return fact_source(self.content, fact)
@@ -597,7 +622,8 @@ class EditionSealNode:
             outcome_facts = ()
             if self.followup is not None:
                 # Reconcile checked decisions first; an invalid supersession cannot open a question.
-                decisions, _, _ = reconcile(parent_pin, before, incoming, new_records, questions, source_identity=source_identity)
+                decisions, _, _ = reconcile(parent_pin, before, incoming, new_records, questions,
+                                            source_identity=source_identity, pending=pending)
                 try:
                     outcome_facts, questions = self.followup.prepare(
                         now=context.cutoff,
@@ -610,7 +636,7 @@ class EditionSealNode:
                     raise InvalidEdition(str(exc)) from exc
             facts, update, questions = reconcile(
                 parent_pin, before, incoming, new_records, questions, source_identity=source_identity,
-                outcome_facts=outcome_facts, cutoff=context.cutoff
+                outcome_facts=outcome_facts, pending=pending, cutoff=context.cutoff
             )
             charter = derive_charter(facts, accepted)
             questions = reconcile_charter_questions(charter, questions)

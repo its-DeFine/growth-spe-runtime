@@ -5,6 +5,8 @@ import asyncio
 import fcntl
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,23 +24,42 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from ..contracts import canonical, digest
+from ..public_sources import saved_snapshots
+from ..source_catalog import DEFAULT_CATALOG, source_ids
+from .claim_preview import DESK_RESULTS_NAME, CycleDeskResults, SourceCheckCounts, proposal_duplicate_groups
 from .contracts import Pin
-from .live_inputs import collect, knowledge, opportunity, plan
+from .hypothesis_check import check_hypotheses
+from .live_inputs import collect, knowledge, knowledge_context, opportunity, plan
+from .live_prompts import source_duplicate_report
 from .native_state import decode
 from .native_worker import make_worker
 from .native_workflow import SPEWorkflow
+from .opportunity_scouts import SCOUT_ROLES, SHORTLIST_NODE
+from .provider_routing import RoutedAdapter
 from .qualified_worker import (
     Runtime,
     edition_content,
     load_admission,
+    open_worker_ledgers,
     private_dir,
     worker_lease,
+    workflow_identity,
     write_immutable,
 )
 from .receipt_verifier import OPERATOR_ROLE
+from .research_notebook import Notebook
+from .research_review import cycle_report
 from .routes import FinalReviewOutcome
 from .run_report import replace_file, temporal_link
-from .runtime_config import Server, Trust
+from .runtime_config import RuntimeConfig, Server, Trust, parse_private_document
+from .source_selection import select_sources
+from .truth_loop import scope_of
+
+MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
+
+
+class RunnerBusy(ValueError):
+    pass
 
 
 @contextmanager
@@ -47,7 +68,7 @@ def runner_lease(state):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("A cycle runner already owns this state directory") from None
+            raise RunnerBusy("A cycle runner already owns this state directory") from None
         yield
 
 
@@ -59,12 +80,12 @@ def save(path, data):
     replace_file(path, canonical(data))
 
 
-def load_cycle(state, *, new=False):
+def load_cycle(state, *, new=False, source_catalog=DEFAULT_CATALOG):
     path = state / "current.json"
     current = read(path) if path.exists() else {}
     if new and current and not current.get("finished"):
         raise ValueError("This cycle is still active. Resume it with the original command.")
-    if not new and current.get("finished") and current["finished"] not in ("approved", "no new opportunities"):
+    if not new and current.get("finished") and current["finished"] not in ("approved", "no new opportunities", "no actionable opportunities"):
         raise ValueError(
             f"The last cycle stopped at {current['finished']}. Inspect its report before starting another."
         )
@@ -73,11 +94,13 @@ def load_cycle(state, *, new=False):
         and not current.get("stages")
         and datetime.now(UTC) >= datetime.fromisoformat(current["started"]) + timedelta(days=1)
     )
-    if new or not current or current.get("finished") in ("approved", "no new opportunities") or expired_intake:
+    if new or not current or current.get("finished") in ("approved", "no new opportunities", "no actionable opportunities") or expired_intake:
+        source_ids(source_catalog)
         now = datetime.now(UTC)
         current = {
             "cycle": now.strftime("live-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8],
             "started": now.isoformat(),
+            "source_catalog": source_catalog,
         }
         save(path, current)
     return current
@@ -108,7 +131,23 @@ def trace_settings():
     return {"enabled": False}
 
 
-async def wait_stage(runtime, handle, key, report):
+def open_review_report(state, current, report, kind, run, binding):
+    review = {"run": run, "binding": binding}
+    if MACOS_OPEN is None or current.get("opened_review") == review:
+        return
+    try:
+        stage = read(report.with_name("stages.json")).get(kind, {})
+        if not report.is_file() or stage.get("phase") != "awaiting_review" or stage.get("binding_digest") != binding:
+            raise ValueError("The report does not match the pending review.")
+        subprocess.run([MACOS_OPEN, str(report)], check=True, timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Could not open the {kind} report automatically. {exc}", file=sys.stderr, flush=True)
+        return
+    current["opened_review"] = review
+    save(state / "current.json", current)
+
+
+async def wait_stage(runtime, handle, key, report, current, owner_review=None):
     result = asyncio.create_task(handle.result())
     last = None
     try:
@@ -135,6 +174,22 @@ async def wait_stage(runtime, handle, key, report):
                         id="opportunities", version="1", sha256=gate.payload["binding"]["artifact_digest"]
                     )
                 )
+                kind = runtime.admissions[key].kind
+                if kind == "knowledge":
+                    checked = source_duplicate_report(runtime.content, runtime.admissions[key])
+                    counts = None
+                    if checked is not None:
+                        counts = {field: checked["counts"][field] for field in SourceCheckCounts.model_fields}
+                    desks = CycleDeskResults(cycle=current["cycle"], desk_results=values["desk_results"],
+                                             source_check=counts)
+                    # The bookmarked research may have reviewed proposals and source-check notes.
+                    # The formal stage still uses its own native result and report.
+                    if (not owner_review or not owner_review.artifact_click
+                            or cycle_report(runtime.state, current["cycle"], DESK_RESULTS_NAME) is None):
+                        save(runtime.state / DESK_RESULTS_NAME, desks.model_dump(mode="json"))
+                    repeats = proposal_duplicate_groups(desks.desk_results)
+                    print(f"Agent suggestions checked for repeats: {sum(len(group) - 1 for group in repeats.values())} repeated.",
+                          flush=True)
                 save(
                     path,
                     dict(
@@ -145,19 +200,73 @@ async def wait_stage(runtime, handle, key, report):
                         **gate.payload,
                     ),
                 )
-                item_command = ("Review individual items: scripts/review.sh items\n"
-                                if runtime.admissions[key].kind != "plan" else "")
-                print(
-                    f"Signed review required. Read {report}\nReview binding: {path}\n{item_command}"
-                    f"Submit: uv run --frozen spe-temporal --config {runtime.root / 'active.json'} "
-                    f"review {key} {handle.result_run_id} approve /path/to/signed-review.json",
-                    flush=True,
-                )
+                if not owner_review:
+                    open_review_report(runtime.state, current, report, kind, handle.result_run_id,
+                                       gate.payload["binding_digest"])
+                if owner_review and owner_review.artifact_click:
+                    print(f"Opening the bound {kind.title()} review. Waiting for your decision.", flush=True)
+                else:
+                    item_command = ("Review individual items: scripts/review.sh items\n" if kind != "plan" else "")
+                    print(
+                        f"Signed review required. Read {report}\nReview binding: {path}\n{item_command}"
+                        f"Inspect: scripts/review.sh show --cli\n"
+                        f"Whole stage: scripts/review.sh approve or scripts/review.sh reject",
+                        flush=True,
+                    )
+                if owner_review:
+                    await owner_review.gate(kind, path, handle)
         return decode(await result)
     finally:
         if not result.done():
             result.cancel()
             await asyncio.gather(result, return_exceptions=True)
+
+
+def finish_empty_opportunity(runtime, current, handle, result, *, open_report=False):
+    """Under the runner lease, close only the current stage's completed, empty native result."""
+    if result.get("shortlist") != () or current.get("finished") not in (
+        None, "opportunity: no signed output", "no new opportunities",
+    ):
+        return False
+    stages = current["stages"]
+    manifest = runtime.admissions.get(stages.get("opportunity"))
+    if (set(stages) != {"knowledge", "opportunity"} or not manifest or manifest.kind != "opportunity"
+            or manifest.cycle_id != current["cycle"] or runtime.workflow_id(manifest) != handle.id
+            or result.get("bundle") != manifest.bundle or result.get("world_digest") != manifest.edition.edition.sha256):
+        return False
+    decision = result.get("decision")
+    if decision is None:
+        # A successful editor can shortlist zero ideas even on the first cycle. Require the
+        # four bound model calls and the completed triage body, including the native error fields.
+        body = result.get("draft_body") or {}
+        calls = sorted(row.step_id for row in result.get("usage", ()) if row.model_call)
+        if (calls != sorted((*SCOUT_ROLES, SHORTLIST_NODE)) or result.get("failures") != ()
+                or result.get("refusals") != () or result.get("case_refusals") != {}
+                or body.get("world") != result["world_digest"] or body.get("candidates") != []
+                or any(result.get(field, "missing") is not None for field in (
+                    "decision", "interrupt_payload", "committed_digest", "approved_digest", "receipt_id"
+                ))):
+            return False
+    elif decision not in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE) or not result.get("committed_digest"):
+        return False
+
+    report = runtime.reports.path / digest(runtime.cycle_key(manifest)) / "report.html"
+    stage = read(report.with_name("stages.json")).get("opportunity", {})
+    history = temporal_link(runtime.config.temporal_ui_base, runtime.config.server.namespace, handle.id,
+                            handle.result_run_id)
+    if (not handle.result_run_id or read(runtime.state / "current.json") != current or not report.is_file()
+            or stage.get("phase") != "completed" or stage.get("temporal") != history
+            or stage.get("decision") != decision or stage.get("opportunities") != []):
+        raise ValueError("The current cycle and its completed Opportunity report must match the native result.")
+    current["finished"] = "no new opportunities"
+    save(runtime.state / "current.json", current)
+    print(f"No new opportunities to plan. Private report: {report}", flush=True)
+    if open_report and MACOS_OPEN:
+        try:
+            subprocess.run([MACOS_OPEN, str(report)], check=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"Could not open the completed Opportunity report. {exc}", file=sys.stderr, flush=True)
+    return True
 
 
 def usage(runtime, workflow):
@@ -177,7 +286,102 @@ def usage(runtime, workflow):
     }
 
 
-async def run_cycle(template, *, collect_only=False, new=False):
+def prepare_source_review(template, state, current, snapshots, *, discovery=False, existing_only=False):
+    """Pin each research step's released inputs and outputs under the Knowledge stage budget."""
+    config = parse_private_document(template.read_bytes(), RuntimeConfig.model_validate_json, "runtime configuration")
+    cycle = current["cycle"]
+    context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
+    scope = workflow_identity(config.server.namespace, "knowledge", context)
+    step = "source-discovery" if discovery else "source-selection"
+    if existing_only:
+        path = state / "activity-journal.db"
+        if not path.is_file():
+            if (state / "provider-ledger.db").exists() or path.with_suffix(".db.locks").exists():
+                raise ValueError("incomplete worker state: missing activity-journal.db")
+            return None
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as existing:
+            if not existing.execute("SELECT 1 FROM effects WHERE operation=? AND stage=?", (scope, step)).fetchone():
+                return None
+    adapter = RoutedAdapter(config.models, enabled=config.live_models)
+    journal, ledger = open_worker_ledgers(state, adapter, config.budget)
+    content = private_dir(state / "content")
+
+    def frozen(db, stage, make):
+        receipt = db.execute("SELECT digest FROM effects WHERE operation=? AND stage=?", (scope, stage)).fetchone()
+        if receipt:
+            data = (content / receipt[0]).read_bytes()
+            if sha256(data).hexdigest() != receipt[0]:
+                raise ValueError("Source review differs from its recorded digest")
+            return json.loads(data)
+        data = make()
+        body = canonical(data).encode()
+        key = sha256(body).hexdigest()
+        write_immutable(content / key, body)
+        with db:
+            db.execute("INSERT INTO effects VALUES(?,?,?)", (scope, stage, key))
+        return data
+
+    with closing(journal.connect()) as db:
+        if not existing_only:
+            inventory = digest(snapshots)
+
+            def guidance():
+                notebook = Notebook(state, scope_of(config.server.namespace, context))
+                released = {"feedback": notebook.discovery_feedback(cycle)} if discovery else notebook.model_context()
+                return {"cycle": cycle, "inventory": inventory, **released}
+
+            inputs = frozen(db, step + "-inputs", guidance)
+            if inputs["cycle"] != cycle or inputs["inventory"] != inventory:
+                raise ValueError("Saved source intake differs from the frozen source review inputs")
+
+        def search(engine, query):
+            from .public_search import PublicSearchError, search_public
+            from .source_discovery import PublicSearchOutcomeError
+
+            key = digest([engine, query])
+            reserved = "source-discovery-reserved/" + key
+            results = "source-discovery-response/" + key
+
+            def fetch():
+                prior = db.execute(
+                    "SELECT stage FROM effects WHERE operation=? AND stage GLOB 'source-discovery-reserved/*'",
+                    (scope,),
+                ).fetchall()
+                if (reserved,) in prior:
+                    return {"status": "uncertain", "detail": "The search was dispatched without a recorded response."}
+                if len(prior) >= 3:
+                    raise ValueError("This cycle has already dispatched its three public searches")
+                frozen(db, reserved, lambda: {"engine": engine, "query": query})
+                try:
+                    hits = search_public(engine, query)
+                except PublicSearchError as exc:
+                    # The public client reports fixed service/HTTP errors without response bodies.
+                    return {"status": "failed", "detail": str(exc)}
+                return {"status": "completed", "hits": hits}
+
+            response = frozen(db, results, fetch)
+            if response["status"] != "completed":
+                raise PublicSearchOutcomeError(response["status"], response["detail"])
+            return response["hits"]
+
+        def review():
+            port = ledger.scoped(scope)
+            if discovery:
+                from .source_discovery import discover_sources
+
+                return discover_sources(port, cycle, snapshots, feedback=inputs["feedback"], search=search)
+            selected = select_sources(port, cycle, snapshots, coaching=inputs["coaching"], context=inputs["hypotheses"])
+            selected["claim_coaching"] = [row for row in inputs["coaching"] if row["item_kind"] == "claim"]
+            selected["checks"] = check_hypotheses(port, cycle, snapshots, inputs["hypotheses"])
+            return selected
+
+        result = frozen(db, step, review)
+    save(state / (step + ".json"), result)
+    return result
+
+
+async def run_cycle(template, *, collect_only=False, select_sources_only=False, discover_sources_only=False, new=False,
+                    owner_review=None):
     root = template.resolve().parent
     config = read(template)
     state = private_dir(root / config["state_dir"])
@@ -185,9 +389,49 @@ async def run_cycle(template, *, collect_only=False, new=False):
     if server.auth != "local-dev":
         raise ValueError("The live runner requires the local Temporal development server")
     with runner_lease(state):
-        current = load_cycle(state, new=new)
+        if select_sources_only or discover_sources_only:
+            if new or collect_only or (select_sources_only and discover_sources_only):
+                raise ValueError("Choose one research step on the saved cycle, after collection")
+            if not (state / "current.json").exists():
+                raise ValueError("No saved cycle. First run scripts/run_live_cycle.sh --collect-only")
+            current = read(state / "current.json")
+        elif owner_review:
+            # Keep the owner's exact reviewed intake. Ordinary scheduler runs may start a fresh one.
+            current = read(state / "current.json")
+            owner_review.prepare(current)
+        else:
+            current = load_cycle(state, new=new, source_catalog=config.get("source_catalog", DEFAULT_CATALOG))
         cycle = current["cycle"]
         print(f"Cycle {cycle}", flush=True)
+        catalog = current.get("source_catalog", DEFAULT_CATALOG)
+        if discover_sources_only:
+            admitted = bool(current.get("stages"))
+            snapshots = None if admitted else saved_snapshots(state, cycle, catalog)
+            result = prepare_source_review(template, state, current, snapshots, discovery=True, existing_only=admitted)
+            if result is None:
+                print("This existing Knowledge admission predates public discovery.")
+            else:
+                searches = result["searches"]
+                leads = sum(len(row["links"]) for row in searches)
+                print(f"Public discovery: {len(searches)} searches, {leads} leads. "
+                      f"Review: {state / 'source-discovery.json'}", flush=True)
+            return
+        if select_sources_only:
+            if current.get("stages"):
+                admitted = load_admission(state, current["stages"]["knowledge"])
+                if admitted.source_selection is None:
+                    print("This existing Knowledge admission predates source selection.")
+                    return
+                raw = edition_content(state).read(admitted.source_selection)
+                if sha256(raw).hexdigest() != admitted.source_selection.sha256:
+                    raise ValueError("Admitted source selection differs from its digest")
+                save(state / "source-selection.json", json.loads(raw))
+            else:
+                snapshots = saved_snapshots(state, cycle, catalog)
+                selection = prepare_source_review(template, state, current, snapshots)
+                print(f"Reviewed {len(selection['rows'])} saved public records.", flush=True)
+            print(f"Source review: {state / 'source-selection.json'}", flush=True)
+            return
         client = None
         provider = None
         if not collect_only:
@@ -202,8 +446,13 @@ async def run_cycle(template, *, collect_only=False, new=False):
                 flush=True,
             )
         if not current.get("stages"):
-            snapshots = collect(state, cycle, datetime.fromisoformat(current["started"]))
+            prior_reviews = (state / "source-selection.json", state / "source-discovery.json")
+            if owner_review or any(path.exists() and read(path)["cycle"] == cycle for path in prior_reviews):
+                snapshots = saved_snapshots(state, cycle, catalog)
+            else:
+                snapshots = collect(state, cycle, datetime.fromisoformat(current["started"]), catalog)
             if collect_only:
+                print("Collection complete. Run scripts/review.sh items to review the proposed claims and save your choices before signing.")
                 return
             trust = Trust.model_validate(config["trust"])
             operator_trust = trust.verifier(root, None, role=OPERATOR_ROLE)
@@ -214,12 +463,19 @@ async def run_cycle(template, *, collect_only=False, new=False):
             ]
             trust.verifier(root, None)
             prior = state / "approved-edition.json"
+            selection = prepare_source_review(template, state, current, snapshots)
+            prepare_source_review(template, state, current, snapshots, discovery=True)
+            if owner_review:
+                owner_review.check_cycle(current)
+            context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
             manifest = knowledge(
                 state,
                 cycle,
                 snapshots,
                 operators,
                 Pin.model_validate(read(prior)) if prior.exists() else None,
+                selection=selection, source_catalog=catalog,
+                working_context=Notebook(state, scope_of(server.namespace, context)).working_context(),
             )
             admit(root, config, current, manifest)
         elif collect_only:
@@ -237,6 +493,8 @@ async def run_cycle(template, *, collect_only=False, new=False):
             for kind in ("knowledge", "opportunity", "plan"):
                 key = current["stages"].get(kind)
                 if key is None:
+                    if owner_review:
+                        owner_review.preparing(kind)
                     # The owner can cite facts in the new edition while reviewing Knowledge.
                     # Freeze these terms with Opportunity so Plan and retries use the same inputs.
                     if kind == "opportunity":
@@ -249,6 +507,7 @@ async def run_cycle(template, *, collect_only=False, new=False):
                 active = root / "active.json"
                 save(active, {**config, "admissions": list(current["stages"].values())})
                 runtime = Runtime(active, tracer=provider.get_tracer("spe-runtime"))
+                runtime.reports.preview_config = template.resolve()
                 runtime.check()
                 report = runtime.reports.path / digest(runtime.cycle_key(previous)) / "report.html"
                 with worker_lease(state):
@@ -265,33 +524,41 @@ async def run_cycle(template, *, collect_only=False, new=False):
                             f"\nReport: {report}",
                             flush=True,
                         )
-                        result = await wait_stage(runtime, handle, key, report)
+                        result = await wait_stage(runtime, handle, key, report, current, owner_review)
                 counts = usage(runtime, handle.id)
                 print(f"{kind} model usage: {canonical(counts)}", flush=True)
+                outcome = result.get("decision")
                 if kind == "knowledge":
                     decision = result.get("edition_decision")
+                    outcome = decision.decision if decision else None
                     approved = (
                         decision
-                        and decision.decision in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE)
+                        and outcome in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE)
                         and decision.artifact.pin.sha256 == decision.approved_digest
                         and decision.artifact.review
                     )
                     if approved:
                         save(state / "approved-edition.json", decision.artifact.pin.model_dump())
                 elif kind == "opportunity":
-                    approved = result.get("decision") in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE) and result.get(
+                    approved = outcome in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE) and result.get(
                         "committed_digest"
                     )
-                    no_fresh_ideas = (result.get("decision") is None and not result.get("failures")
-                                      and any(item.get("kind") == "proposed" for item in runtime.truth.feedback(handle.id)))
-                    if not result.get("shortlist") and (approved or no_fresh_ideas):
-                        current["finished"] = "no new opportunities"
+                    if finish_empty_opportunity(runtime, current, handle, result,
+                                                open_report=bool(owner_review and owner_review.artifact_click)):
+                        return
+                    if approved and previous.edition.offer_evidence is not None and not result.get("cases"):
+                        current["finished"] = "no actionable opportunities"
                         save(state / "current.json", current)
-                        print(f"No new opportunities to plan. Private report: {report}", flush=True)
+                        print(f"The reviewed opportunities have no supported plan actions. Read the gaps in {report}.", flush=True)
                         return
                 else:
-                    approved = result.get("decision") == FinalReviewOutcome.APPROVE and result.get("draft")
+                    approved = outcome == FinalReviewOutcome.APPROVE and result.get("draft")
                 if not approved:
+                    if owner_review and owner_review.artifact_click and outcome == FinalReviewOutcome.REJECT:
+                        current["finished"] = f"{kind}: rejected"
+                        save(state / "current.json", current)
+                        print(f"You rejected {kind.title()}. Private report: {report}", flush=True)
+                        return
                     current["finished"] = f"{kind}: no signed output"
                     save(state / "current.json", current)
                     raise ValueError(
@@ -318,14 +585,18 @@ async def run_cycle(template, *, collect_only=False, new=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument(
-        "--collect-only", action="store_true", help="Fetch the seven inputs without Temporal or models"
-    )
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--collect-only", action="store_true", help="Collect this cycle's public inputs without models")
+    operation.add_argument("--select-sources", action="store_true",
+                           help="Review the saved public inputs using the Knowledge model budget before signing")
+    operation.add_argument("--discover-sources", action="store_true",
+                           help="Find new public leads with up to three searches for the saved cycle")
     parser.add_argument("--new", action="store_true", help="Start a fresh cycle after inspecting a closed run")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        asyncio.run(run_cycle(args.config, collect_only=args.collect_only, new=args.new))
+        asyncio.run(run_cycle(args.config, collect_only=args.collect_only, select_sources_only=args.select_sources,
+                              discover_sources_only=args.discover_sources, new=args.new))
     except KeyboardInterrupt:
         sys.exit("Stopped local worker. Rerun the command to resume the same pending cycle.")
     except (ValueError, OSError, RuntimeError, RPCError) as exc:

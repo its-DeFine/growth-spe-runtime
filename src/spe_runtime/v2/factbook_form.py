@@ -134,6 +134,7 @@ class FormServer(HTTPServer):
 class FormHandler(BaseHTTPRequestHandler):
     server: FormServer
     timeout = 10
+    content_policy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
 
     def log_message(self, *_):
         # Requests contain a temporary private URL.
@@ -147,8 +148,7 @@ class FormHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         # Keep the private path out of referrers and retain Origin on same-origin form posts.
         self.send_header("Referrer-Policy", "strict-origin")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", self.content_policy)
         self.end_headers()
         self.wfile.write(body)
 

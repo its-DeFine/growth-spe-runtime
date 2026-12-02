@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 from collections import defaultdict
 from html import escape
 from pathlib import Path
@@ -102,6 +103,7 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         "has_edition": edition is not None,
     }
     if edition:
+        result["desk_suggestions"] = sum(len(desk.proposals) for desk in state.get("desk_results", ()))
         result["parent"] = edition.parent.sha256 if edition.parent else None
         index = locate_sources(state.get("intake", ()))
         if edition.update_record:
@@ -134,6 +136,12 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
             {"idea_id": candidate["idea"]["id"], "route": body.get("routes", {}).get(candidate["idea"]["id"])}
             for candidate in body.get("candidates", ()) if candidate["idea"]["id"] not in covered
         )
+        if body.get("proposed_terms"):
+            from .item_review import describe_proposal
+            for row in result["opportunities"]:
+                key = row["idea_id"]
+                if key in body["proposed_terms"]:
+                    row["proposal"] = describe_proposal(body["proposed_terms"][key], body["routes"][key], body["supported_facts"])
         result["scores"] = [wire(row) for row in score_artifact("opportunities", body)]
     if draft:
         result["plans"] = [wire(row) for row in draft.ideas]
@@ -169,6 +177,7 @@ def replace_file(path: Path, text: str):
 class RunReports:
     def __init__(self, path: Path):
         self.path = path
+        self.preview_config: Path | None = None
 
     def write(self, run_key: str, workflow_id: str, stage: str, phase: str, snapshot: dict):
         directory = self.path / digest(run_key)
@@ -181,7 +190,7 @@ class RunReports:
             if not (phase == "awaiting_review" and previous
                     and previous["phase"] in ("completed", "failed", "cancelled")):
                 stages[stage] = {"phase": phase, **snapshot}
-            sections = sections_for(stages)
+            sections = sections_for(stages, preview_config=self.preview_config)
             replace_file(directory / "report.html", render(workflow_id, sections, html=True))
             replace_file(directory / "report.md", render(workflow_id, sections, html=False))
             replace_file(snapshots, json.dumps(stages, ensure_ascii=False, sort_keys=True))
@@ -192,7 +201,7 @@ def ordered_stages(stages):
     return [(stage, stages[stage]) for stage in ("knowledge", "opportunity", "plan") if stage in stages]
 
 
-def sections_for(stages):
+def sections_for(stages, *, preview_config=None):
     sections = []
     edition = stages.get("knowledge", {})
     delta = edition.get("facts", {})
@@ -217,7 +226,16 @@ def sections_for(stages):
         if row["binding_digest"] and row["phase"] == "awaiting_review":
             decisions.append(f"{name}: approve, reject or request a change. Use the signed review channel.")
             if stage in ("knowledge", "opportunity"):
-                decisions.append("Run scripts/review.sh items to tick the items to keep and leave comments.")
+                decisions.append("Run scripts/review.sh items. Choose Yes or No for each item you want to decide. "
+                                 "Leave other items pending. Comments are optional.")
+            if stage == "knowledge" and preview_config:
+                command = shlex.join(["scripts/review.sh", "preview", "--config", str(preview_config)])
+                count = row.get("desk_suggestions", 0)
+                intro = (f"Review {count} desk suggestion{'s' if count != 1 else ''} separately. " if count else "")
+                decisions.append(intro + "Open the private world notebook and source decisions. "
+                                 f"From the runtime checkout, run {command} and open the local link it prints. "
+                                 "You can edit your choices and comments there. After this Knowledge review closes, "
+                                 "each suggestion you want to keep needs separate operator approval for a later edition.")
             decisions.append(f"Decision reference: {row['binding_digest']}")
         elif row["decision"]:
             decisions.append(f"{name}: {row['decision']} recorded.")
@@ -231,6 +249,8 @@ def sections_for(stages):
         items = []
         for truth in truths:
             origin = f"Approved proposal {truth['proposal']}" if "proposal" in truth else "Owner truth"
+            if truth.get("basis") == "owner_premise":
+                origin = "Signed owner premise"
             items.append(f"{origin} · {truth['view']} · {truth['statement']} · Author: {truth['author']} "
                          f"· Date: {truth['as_of']} · Expires: {truth.get('expires_at', 'no expiry')}"
                          + (f" · Source: {truth['source']}" if truth.get("source") else ""))
@@ -240,7 +260,7 @@ def sections_for(stages):
     for stage, row in ordered_stages(stages):
         for item in row.get("feedback", ()):
             if item.get("kind") == "item":
-                action = "Approved" if item["selected"] else "Left out"
+                action = {True: "Approved", False: "Left out", None: "Pending"}[item["selected"]]
                 earlier[item["run"], item["item_id"]] = (
                     f"{item['slot']} · {action} · {item['note']} · Source: {item['source']}"
                 )
@@ -280,6 +300,9 @@ def sections_for(stages):
             verdict.append(f"{name}: {reviewer['outcome']}")
             verdict.extend(f"{finding['severity']}: {finding['detail']}" for finding in reviewer["findings"])
         for case in row["opportunities"]:
+            if case.get("proposal"):
+                opportunities.append(case["proposal"])
+                continue
             cost = money(case.get("cost"), case.get("currency"))
             opportunities.append(
                 f"{case['idea_id']} · {case.get('route') or 'not decided'} · Cost: {cost}"
@@ -324,8 +347,10 @@ def at_a_glance(stages, delta, new, changed):
     for stage, row in ordered_stages(stages):
         name = label(stage)
         if row["binding_digest"] and row["phase"] == "awaiting_review":
-            lines.append(f"Your decision is needed on: {name}. Approve makes it official and the next run builds on it; "
-                         "reject keeps the previous approved version. Nothing is published either way.")
+            if stage in ("knowledge", "opportunity"):
+                lines.append(f"{name} is ready for review. Only the items you mark Yes and sign can move on.")
+            else:
+                lines.append(f"{name} is ready for review. Your signature records your decision on the whole plan.")
     if stages.get("knowledge", {}).get("has_edition"):
         lines.append(f"Fact book: {new} new and {changed} changed facts in this draft.")
         for key, desk in DESKS.items():

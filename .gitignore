@@ -10,6 +10,7 @@ __pycache__/
 dist/
 /deploy/local-live/state/
 /deploy/local-live/trust/
+/deploy/local-live/artifact-click.json
 /deploy/local-live/active.json
 /deploy/local-live/operator-inbox/
 /deploy/local-live/truth.json

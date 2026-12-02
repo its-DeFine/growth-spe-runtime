@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from ..contracts import digest
 from .execution import ActivityContext as Runtime, Workload
 from .contracts import ID, Closed, Context
-from .interfaces import OpportunityGraphInput, OpportunityState, ScoutIdea, ScoutNode, ShortlistUpdate
+from .interfaces import OpportunityGraphInput, OpportunityState, ProposedTerms, ScoutIdea, ScoutNode, ShortlistUpdate
 from .model_port import CostGateClosed, MeteredCallPort, ModelPortError
 from .routes import FailureRoute
 from .state import Failure
@@ -32,6 +32,7 @@ class _ScoutReply(Closed):
 
 class _EditorReply(Closed):
     idea_ids: tuple[ID, ...]
+    proposed_terms: dict[ID, ProposedTerms] = {}
 
 
 def _model_request(role: str, state: OpportunityState) -> dict[str, object]:
@@ -69,14 +70,17 @@ def _model_update(
     try:
         raw = json.dumps(reply.output)
         if role == SHORTLIST_NODE:
-            selected = _EditorReply.model_validate_json(raw).idea_ids
+            editor = _EditorReply.model_validate_json(raw)
+            selected = editor.idea_ids
             candidates = {idea.idea.id: idea for idea in state.get("scout_ideas", ())}
-            if not set(selected) <= candidates.keys():
+            if not set(selected) <= candidates.keys() or not editor.proposed_terms.keys() <= set(selected):
                 update["failures"] = (
                     _failure(role, FailureRoute.PIN_MISMATCH, "invalid shortlist selection"),
                 )
             else:
                 update["shortlist"] = tuple(candidates[idea_id] for idea_id in selected)
+                if editor.proposed_terms:
+                    update["proposed_terms"] = editor.proposed_terms
         else:
             update["scout_ideas"] = _ScoutReply.model_validate_json(raw).ideas
     except (TypeError, ValueError):
@@ -143,6 +147,8 @@ def bind_scout_node(
                 shortlist = ()
                 failures += (_failure(name, FailureRoute.PIN_MISMATCH, "invalid shortlist selection"),)
             result["shortlist"] = shortlist
+            if shortlist and update.get("proposed_terms"):
+                result["proposed_terms"] = update["proposed_terms"]
         else:
             ideas = update.get("scout_ideas", ())
             result["scout_ideas"] = tuple(idea for idea in ideas if idea.world_digest == world_digest)

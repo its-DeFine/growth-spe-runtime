@@ -70,7 +70,7 @@ def operator_data(content: EditionContent, state: KnowledgeState, cutoff=None) -
             kept = [{"slot": f.slot, "value": f.value} for f in intake.facts if f.fact_id in parent_ids]
             if kept:
                 records.append({"statement_id": intake.statement.statement_id, "selected_claims_as_data": kept})
-        else:
+        elif cutoff is None or any(not f.treasury or f.as_of <= cutoff < f.treasury.until for f in intake.facts):
             records.append(operator_prompt_data(intake))
     return records
 
@@ -103,7 +103,8 @@ class SPEDeskNode:
         for row in state.get("statements", ()):
             if row.read_back_ref:
                 facts.extend(self.content.get(row.read_back_ref, Intake).facts)
-        spe_facts = [fact for fact in facts if fact.model == "spe" and not is_truth(fact) and fact.status != "retracted"]
+        spe_facts = [fact for fact in facts if fact.model == "spe" and not is_truth(fact) and fact.status != "retracted"
+                     and (not fact.treasury or fact.as_of <= context.cutoff < fact.treasury.until)]
         spe_facts.extend(f for f in active_truths(self.content, state, context.cutoff).values() if f.model == "spe")
         # A resolver returns typed facts from the pinned source batches, never model-invented facts.
         indexed = {fact.fact_id: fact for fact in spe_facts}

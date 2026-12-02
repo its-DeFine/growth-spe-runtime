@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import Field
@@ -14,6 +15,7 @@ from .interfaces import (
     CaseForSuccess,
     ChallengeRecord,
     OpportunityState,
+    ProposedTerms,
     ReviewerInput,
     ScoutIdea,
     TriageUpdate,
@@ -89,6 +91,34 @@ class EditionInputs(Closed):
     budget: NonNegDecimal | None
     budget_currency: ID | None
     budget_ref: Pin
+    # Present only on live admissions that request an agent-drafted proposal.
+    budget_until: Time | None = Field(default=None, exclude_if=lambda value: value is None)
+    offer_evidence: dict[ID, dict[str, str]] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def assess_proposed_terms(terms: ProposedTerms, scout: ScoutIdea, edition: EditionInputs, context: Context):
+    known = set(edition.supported_facts)
+    offers = edition.offer_evidence or {}
+    goal_fit = Assessment(verdict="pass" if terms.goal_id in edition.goal_ids else "unknown",
+                          evidence=scout.evidence or (edition.charter_ref,))
+    # Compare the proposed terms with typed values in a separate signed offer.
+    # Words, the spending ceiling and the model's own assessments cannot supply an offer.
+    offer = offers.get(terms.offer_ref.id) if terms.offer_ref in known else None
+    actions = terms.actions
+    if not actions:
+        return None
+    eligible = bool(offer and terms.currency == "USD" and terms.cost == Decimal(offer["total_usd"])
+                    and terms.owner == offer["available_owner"] and all(
+                        row.order == pos and context.cutoff < row.due_at <= datetime.fromisoformat(offer["expires_at"])
+                        and (edition.budget_until is None or row.due_at <= edition.budget_until)
+                        and set(row.evidence_refs) <= known for pos, row in enumerate(actions, 1)))
+    assessment = Assessment(verdict="pass" if eligible else "unknown",
+                            evidence=(terms.offer_ref,) if offer else (edition.budget_ref,))
+    return IdeaInputs(proposal=terms.proposal, goal_id=terms.goal_id, goal_fit=goal_fit,
+                      cost=terms.cost, currency=terms.currency, resources=assessment,
+                      measure=actions[-1].measure,
+                      due_at=actions[-1].due_at, stop_rule=terms.stop_rule,
+                      owner=terms.owner, limit_checks={}, revisit_trigger="New supporting evidence", questions={})
 
 
 class Reason(Closed):
@@ -340,6 +370,10 @@ def triage(
         if failure.node in {"challenger", "challenge_join"}
     }
 
+    proposals = state.get("proposed_terms", {}) if edition.offer_evidence is not None else {}
+    if proposals:
+        ideas = {**{s.idea.id: assess_proposed_terms(proposals[s.idea.id], s, edition, context)
+                    for s in scouts if s.idea.id in proposals}, **ideas}
     routes, criteria, cases, bodies, refusals, gaps, usage = {}, {}, [], {}, {}, [], []
     for scout in sorted(scouts, key=lambda item: item.idea.id):
         ident = scout.idea.id
@@ -438,6 +472,15 @@ def triage(
             "bodies": {key: value.model_dump(mode="json") for key, value in bodies.items()},
             "gaps": [gap.model_dump(mode="json", by_alias=True) for gap in gaps],
         }
+        if proposals:
+            draft_body["proposed_terms"] = {key: terms.model_dump(mode="json") for key, terms in proposals.items()}
+            for terms in proposals.values():
+                pin = terms.offer_ref
+                if pin in edition.supported_facts and pin.id in edition.offer_evidence:
+                    offer = edition.offer_evidence[pin.id]
+                    draft_body["supported_facts"][pin.id] = (
+                        f"{offer['statement']} · available owner {offer['available_owner']} · "
+                        f"quoted total USD {offer['total_usd']} · valid through {offer['expires_at']}")
         update["draft_body"] = draft_body
         update["review_input"] = ReviewerInput(
             artifact_digest=digest(draft_body),

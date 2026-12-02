@@ -12,10 +12,13 @@
     "revocations": "trust/revocations.json"
   },
   "models": {
+    "shared_provider": "subscription",
     "providers": {
       "subscription": {
         "transport": "codex",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "xhigh",
+        "service_tier": "priority",
         "max_input_bytes": 60000,
         "max_input_tokens": 120000,
         "max_output_tokens": 4096

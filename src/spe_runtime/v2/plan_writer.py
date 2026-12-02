@@ -151,6 +151,9 @@ def bind_reviewed_w2_recommendations(
         }
     ):
         raise ValueError("completed W2 projection does not match its approved body")
+    for ident, terms in reviewed_body.get("proposed_terms", {}).items():
+        if ident not in reviewed_ideas or [r.model_dump(mode="json") for r in actions.get(ident, ())] != terms["actions"]:
+            raise ValueError("plan actions differ from the signed opportunity terms")
     references = {}
     for case in source.cases:
         if case.route != TriageRoute.GOOD:

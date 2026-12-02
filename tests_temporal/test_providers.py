@@ -55,13 +55,41 @@ def config(*, priced=False):
     return ModelRouting.model_validate_json(json.dumps(data))
 
 
-@pytest.mark.parametrize(("role", "slot", "name"), [
-    ("desk_analyst", "primary", "codex"), ("reviewer", "primary", "claude"),
-    ("reviewer", "fallback", "openai"), ("scout", "fallback", "anthropic"),
-    ("scout", "primary", "local"),
+def test_shared_provider_switch_preserves_role_choices():
+    legacy = config().model_dump(mode="json")
+    assert "shared_provider" not in legacy
+    for shared in ("codex", None, "codex"):
+        routing = ModelRouting.model_validate({**legacy, "shared_provider": shared})
+        assert routing.model_dump(mode="json")["roles"] == legacy["roles"]
+        assert routing.route("desk_analyst", "primary") == routing.providers["codex"]
+        assert routing.route("reviewer", "primary") == routing.providers[shared or "claude"]
+        if shared is None:
+            assert routing.route("reviewer", "fallback") == routing.providers["openai"]
+            assert routing.model_dump(mode="json") == legacy
+        else:
+            with pytest.raises(AdapterNotConfigured):
+                routing.route("reviewer", "fallback")
+            with pytest.raises(AdapterNotConfigured):
+                routing.route("challenger", "primary")  # Outside this configuration's roles.
+    with pytest.raises(ValueError, match="unknown shared_provider"):
+        ModelRouting.model_validate({**legacy, "shared_provider": "missing"})
+
+
+@pytest.mark.parametrize(("role", "slot", "name", "options"), [
+    ("desk_analyst", "primary", "codex", {}),
+    ("desk_analyst", "primary", "codex", {"reasoning_effort": "xhigh", "service_tier": "priority"}),
+    ("desk_analyst", "primary", "codex", {"reasoning_effort": "medium"}),
+    ("reviewer", "primary", "claude", {}),
+    ("reviewer", "fallback", "openai", {}), ("scout", "fallback", "anthropic", {}),
+    ("scout", "primary", "local", {}),
 ])
-def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, slot, name):
+def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, slot, name, options):
     route_config = config()
+    if name == "codex":
+        raw = route_config.model_dump(mode="json")
+        assert {"reasoning_effort", "service_tier"}.isdisjoint(raw["providers"]["codex"])
+        raw["providers"]["codex"].update(options)
+        route_config = ModelRouting.model_validate(raw)
     adapter = RoutedAdapter(route_config, enabled=True)
     monkeypatch.setenv("SPE_TEST_OPENAI", "dummy-recorded-only")
     monkeypatch.setenv("SPE_TEST_ANTHROPIC", "dummy-recorded-only")
@@ -76,6 +104,11 @@ def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, s
         assert "--no-session-persistence" in argv or "--ephemeral" in argv
         assert "SPE_TEST_OPENAI" not in kwargs["env"]
         if name == "codex":
+            assert argv[argv.index("-m") + 1] == route_config.providers["codex"].model
+            overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+            for key, cli_key in (("reasoning_effort", "model_reasoning_effort"), ("service_tier", "service_tier")):
+                expected = [f"{cli_key}={json.dumps(options[key])}"] if key in options else []
+                assert [arg for arg in overrides if arg.startswith(cli_key + "=")] == expected
             rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": body}},
                     {"type": "turn.completed", "usage": counts}]
             return SimpleNamespace(stdout="\n".join(map(json.dumps, rows)))

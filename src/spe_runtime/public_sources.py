@@ -1,27 +1,26 @@
 """Bounded public snapshots. Fixed endpoints, no credentials, redirects or source-driven tools."""
 
 import json
+import sqlite3
+from contextlib import closing
 from hashlib import sha256
 from html.parser import HTMLParser
+from itertools import islice
 
 import httpx
 
 from .contracts import canonical, digest, instant, redact, safe_url
+from .source_catalog import DEFAULT_CATALOG, LEGACY_SOURCES, SOURCES, source_ids
+from .source_catalog import ENDPOINTS as CATALOG_ENDPOINTS
+from .source_feeds import project
 
-ENDPOINTS = {
-    "forum": "https://forum.livepeer.org/latest.json",
-    "docs": "https://docs.livepeer.org/llms.txt",
-    "releases": "https://api.github.com/repos/livepeer/go-livepeer/releases?per_page=3",
-    "chain": "https://arbitrum-one-rpc.publicnode.com",
-    "forum-demand": "https://forum.livepeer.org/t/3386.json",
-    "forum-yield": "https://forum.livepeer.org/t/3396.json",
-    "forum-survey": "https://forum.livepeer.org/t/3397.json",
-}
+# Existing callers, including the original one-shot host, request these seven feeds.
+ENDPOINTS = {name: CATALOG_ENDPOINTS[name] for name in LEGACY_SOURCES}
 MAX_BYTES = 2_000_000
 
 
 def request(client, source, method="GET", payload=None):
-    with client.stream(method, ENDPOINTS[source], json=payload) as response:
+    with client.stream(method, CATALOG_ENDPOINTS[source], json=payload) as response:
         response.raise_for_status()
         if response.is_redirect:
             raise ValueError("redirect not allowed")
@@ -144,7 +143,25 @@ def parse(source, raw):
                 },
             }
         ]
+    if source in SOURCES:
+        entry = SOURCES[source]
+        return list(islice(project(entry, raw), entry["max_items"]))
     raise ValueError("unknown source")
+
+
+def saved_snapshots(state, cycle, source_catalog=DEFAULT_CATALOG):
+    """Read one complete recorded intake in catalog order without fetching missing feeds."""
+    feeds = source_ids(source_catalog)
+    uri = (state / "public-sources.db").resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute("SELECT source,body FROM public_snapshots WHERE operation=?", (cycle,))
+            snapshots = {name: json.loads(body) for name, body in rows}
+    except sqlite3.OperationalError as error:
+        raise ValueError("The saved source intake could not be read.") from error
+    if set(snapshots) != set(feeds) or any(snapshots[name].get("source") != name for name in feeds):
+        raise ValueError("The current cycle has incomplete source snapshots for its public source catalog.")
+    return [snapshots[name] for name in feeds]
 
 
 class PublicCollector:
@@ -167,7 +184,7 @@ class PublicCollector:
     def collect(self, operation, source, now):
         policy = self.policies[source]
         policy.check(now)
-        fingerprint = digest([ENDPOINTS[source], policy.revision])
+        fingerprint = digest([CATALOG_ENDPOINTS[source], policy.revision])
         row = self.store.db.execute(
             "SELECT fingerprint,body FROM public_snapshots WHERE operation=? AND source=?",
             (operation, source),
@@ -222,7 +239,7 @@ class PublicCollector:
             )
         snapshot = {
             "source": source,
-            "endpoint": ENDPOINTS[source],
+            "endpoint": CATALOG_ENDPOINTS[source],
             "retrieved_at": now,
             "response_sha256": sha256(raw).hexdigest(),
             "response_bytes": len(raw),

@@ -1,0 +1,28 @@
+[
+  {
+    "id": "hn-inference",
+    "desk": "world_technology",
+    "url": "https://hn.algolia.com/api/v1/search_by_date?tags=story&query=GPU%20inference&hitsPerPage=5",
+    "kind": "json",
+    "what_to_watch": "Check emerging GPU inference tools before benchmarking them.",
+    "max_items": 3,
+    "parser": "hn_stories"
+  },
+  {
+    "id": "hn-video",
+    "desk": "world_technology",
+    "url": "https://hn.algolia.com/api/v1/search_by_date?tags=story&query=video%20generation&hitsPerPage=5",
+    "kind": "json",
+    "what_to_watch": "Look for video generation tools and reported user needs.",
+    "max_items": 3,
+    "parser": "hn_stories"
+  },
+  {
+    "id": "arxiv",
+    "desk": "world_technology",
+    "url": "https://rss.arxiv.org/rss/cs.CV",
+    "kind": "rss",
+    "what_to_watch": "Review computer vision research for relevant video pipeline improvements.",
+    "max_items": 3
+  }
+]

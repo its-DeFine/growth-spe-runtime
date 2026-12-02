@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import re
 import subprocess
+import sys
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -19,12 +20,14 @@ from .knowledge_edition import CATALOGUE, TRUTH_CATALOGUE, EditionDraft
 from .knowledge_intake import StatementReceiptAdapter
 from .native_worker import ActivityJournal
 from .operator_intake import (
+    CHARTER_SLOTS,
     Charter,
     Fact,
     OperatorRegistry,
     OperatorStatement,
     StatementBinding,
     StatementMark,
+    binding_of,
     check_statement,
     is_truth,
     make_statement,
@@ -118,6 +121,11 @@ class FactBookForm:
             raise FormError("Choose a Knowledge admission listed in the runtime configuration.")
         state = root / config.state_dir
         admission = load_admission(state, admission_id)
+        return cls.from_admission(root, config, admission, inbox, operator, key_id, command)
+
+    @classmethod
+    def from_admission(cls, root, config, admission, inbox, operator, key_id, command):
+        state = root / config.state_dir
         if not isinstance(admission, KnowledgeAdmission) or operator not in admission.operators:
             raise FormError("This Knowledge admission must name the operator.")
         content = edition_content(state)
@@ -146,6 +154,10 @@ class FactBookForm:
             target = fields.get("target") if kind == "retract" else None
             value = {"retract": target} if target else {"statement": words}
             if not target:
+                if fields.get("available_owner") is not None or fields.get("total_usd") is not None:
+                    if not fields.get("available_owner") or not fields.get("total_usd") or not fields.get("expires"):
+                        raise FormError("An offer needs its available owner, quoted total USD and expiry.")
+                    value.update(available_owner=fields["available_owner"].strip(), total_usd=fields["total_usd"].strip())
                 if source:
                     value["source"] = source
                 if proposal := fields.get("proposal"):
@@ -214,11 +226,15 @@ class FactBookForm:
             raise FormError("Operator intake refused this record (" + ", ".join(codes) + ").")
 
     def preview(self, fields: Mapping[str, str], now: datetime, *, channel="local_endpoint") -> OperatorStatement:
-        draft = self.draft(fields, now)
+        return self.sign_draft(self.draft(fields, now), now, channel=channel)
+
+    def sign_draft(self, draft: dict, now: datetime, *, channel: str) -> OperatorStatement:
         verifier = self.verifier()
         try:
             unsigned = make_statement(draft, channel=channel, said_at=now, signer=None)
             self.check(unsigned, verifier, now, draft=True)
+            print(f"Operator input\n{unsigned.model_dump_json(indent=2, exclude={'mark'})}\n"
+                  f"Statement digest {binding_of(unsigned).statement_digest}", file=sys.stderr, flush=True)
             signed = make_statement(
                 draft, channel=channel, said_at=now,
                 signer=LocalSigner(self.command, self.key_id, verifier),
@@ -230,7 +246,7 @@ class FactBookForm:
 
     def submit(self, record: OperatorStatement, now: datetime) -> str:
         self.check(record, self.verifier(), now)
-        if any(is_truth(claim) for claim in record.claims):
+        if any(is_truth(claim) or claim.treasury or claim.slot in CHARTER_SLOTS for claim in record.claims):
             loop = TruthLoop(ActivityJournal(self.journal_path))
             with closing(loop.journal.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")

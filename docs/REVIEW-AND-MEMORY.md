@@ -1,10 +1,12 @@
 # Choose what goes into the next report
 
-When a run asks for your decision, run `scripts/review.sh items`. Open the local address it prints. The page shows the new or changed facts, or the opportunities, in the stage waiting for you.
+After collecting public records, run `scripts/review.sh items` and open the local address. You can review the claims and their sources before registering a signing key. Each claim starts pending. You can save your choices and feedback in a private unsigned draft, leave, and come back. The accepted count changes only after the signed stage decision.
 
-1. Tick each item you want to keep.
-2. Give a reason for each item you leave out. You can also comment on an item you keep.
-3. Select **Sign and submit this selection**. Wait for **Decision recorded** and the count of items kept.
+1. Choose the claims to accept and the claims to leave out. The bulk controls let you set every item, then change individual choices.
+2. Add feedback to any item. Feedback is optional for both choices.
+3. When the Knowledge or Opportunity stage is waiting, open `scripts/review.sh items` again. Check the choices and sign the selection when ready. You can decide some items now and leave others pending for a later review. To finish with zero accepted items, explicitly decline them.
+
+If you used a separate runtime to enroll your key, pass `--draft-from /path/to/state/claim-review-draft.json` to `scripts/review.sh items` for Knowledge. Matching suggestions are editable. Recheck claims that changed. A saved draft never authorizes the workflow to advance.
 
 For example, you can keep a release announcement and leave out a demand claim with the comment “Show a customer order first.” You sign once for that stage. You can make the same choices in the terminal with `scripts/review.sh items --cli`.
 
@@ -18,7 +20,7 @@ Only the opportunities you keep can pass to the plan. The plan still has its own
 
 ```mermaid
 flowchart TD
-    Draft[New facts or opportunities] --> Review[Tick items and add comments]
+    Draft[Proposed claims or opportunities] --> Review[Choose items and add optional comments]
     Review --> Receipt[One signed decision]
     Receipt --> Kept[Kept items go to the next stage]
     Receipt --> Memory[Comments and reasons go into private memory]

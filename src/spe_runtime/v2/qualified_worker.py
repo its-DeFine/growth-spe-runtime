@@ -48,7 +48,9 @@ from .plan_writer import CompletedOpportunity, PlanWriter
 from .provider_ledger import ProviderLedger
 from .provider_routing import RoutedAdapter
 from .receipt_verifier import OPERATOR_ROLE
+from .research_notebook import WorkingContext
 from .review_authority import SignedReviewReceipt
+from .routes import DayRoute
 from .run_report import RunReports, phoenix_link, safe_url, stage_snapshot, temporal_link, wire
 from .run_scoring import RunScoring
 from .runtime_config import RuntimeConfig, parse_private_document
@@ -63,6 +65,7 @@ class Admission(Closed):
     policy: Pin
     rubric: Pin
     cycle_id: ID | None = None
+    working_context: Pin | None = Field(default=None, exclude_if=lambda pin: pin is None)
 
 
 class KnowledgeAdmission(Admission):
@@ -72,6 +75,8 @@ class KnowledgeAdmission(Admission):
     operators: tuple[str, ...]
     batches: tuple[Batch, ...]
     source_facts: tuple[Fact, ...] = ()
+    source_selection: Pin | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_duplicate_check: Pin | None = Field(default=None, exclude_if=lambda value: value is None)
     gaps: tuple[Gap, ...] = ()
 
     def state(self):
@@ -178,9 +183,46 @@ def edition_content(state: Path) -> EditionContent:
 
 def has_runs(journal: Path) -> bool:
     with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        effects = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='effects'").fetchone()
+        if effects and db.execute("SELECT 1 FROM effects WHERE stage IN "
+                                  "('source-selection-inputs','source-discovery-inputs') LIMIT 1").fetchone():
+            return True
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qualified_runs'").fetchone() is None:
             return False
         return db.execute("SELECT 1 FROM qualified_runs LIMIT 1").fetchone() is not None
+
+
+def workflow_identity(namespace, kind, context):
+    return "spe/" + digest([namespace, kind, context.task_id, context.revision_id, context.operation_id])
+
+
+def open_worker_ledgers(state, adapter, budget):
+    """Share recovery checks and budget accounting with the pre-admission source review."""
+    journal = state / "activity-journal.db"
+    ledger = state / "provider-ledger.db"
+    # Concurrent check/start/serve commands must see either a fresh or a complete pair.
+    directory_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        databases = ((journal, "steps"), (ledger, "provider_calls"))
+        if journal.is_file() and not ledger.exists() and not has_runs(journal):
+            # Owner intake (truths, decisions) may create the journal before the first run.
+            # No run has been recorded, so a fresh ledger cannot hide lost provider calls.
+            databases = ((journal, "steps"),)
+        if journal.exists() or ledger.exists() or (state / "activity-journal.db.locks").exists():
+            for path, table in databases:
+                if not path.is_file():
+                    raise ValueError(f"incomplete worker state: missing {path.name}")
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                    found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                       (table,)).fetchone()
+                if found is None:
+                    raise ValueError(f"incomplete worker state: missing {table} in {path.name}")
+        activity_journal = ActivityJournal(journal)
+        provider_ledger = ProviderLedger(ledger, adapter, budget)
+    finally:
+        os.close(directory_fd)
+    return activity_journal, provider_ledger
 
 
 class Runtime:
@@ -193,30 +235,7 @@ class Runtime:
         for directory in ("content", "admissions", "reports", "inbox-snapshots"):
             private_dir(self.state / directory)
         self.adapter = adapter or RoutedAdapter(self.config.models, enabled=self.config.live_models)
-        journal = self.state / "activity-journal.db"
-        ledger = self.state / "provider-ledger.db"
-        # Concurrent check/start/serve commands must see either a fresh or a complete pair.
-        directory_fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(directory_fd, fcntl.LOCK_EX)
-            databases = ((journal, "steps"), (ledger, "provider_calls"))
-            if journal.is_file() and not ledger.exists() and not has_runs(journal):
-                # Owner intake (truths, decisions) may create the journal before the first run.
-                # No run has been recorded, so a fresh ledger cannot hide lost provider calls.
-                databases = ((journal, "steps"),)
-            if journal.exists() or ledger.exists() or (self.state / "activity-journal.db.locks").exists():
-                for path, table in databases:
-                    if not path.is_file():
-                        raise ValueError(f"incomplete worker state: missing {path.name}")
-                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                        found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                                           (table,)).fetchone()
-                    if found is None:
-                        raise ValueError(f"incomplete worker state: missing {table} in {path.name}")
-            self.journal = ActivityJournal(journal)
-            self.ledger = ProviderLedger(ledger, self.adapter, self.config.budget)
-        finally:
-            os.close(directory_fd)
+        self.journal, self.ledger = open_worker_ledgers(self.state, self.adapter, self.config.budget)
         with closing(self.journal.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS edition_decisions(
@@ -246,10 +265,7 @@ class Runtime:
             self.config.trust.verifier(self.root, self.journal.receipt_ledger("qualification"), role=OPERATOR_ROLE)
 
     def workflow_id(self, admission: Admission):
-        return "spe/" + digest([
-            self.config.server.namespace, admission.kind, admission.context.task_id,
-            admission.context.revision_id, admission.context.operation_id,
-        ])
+        return workflow_identity(self.config.server.namespace, admission.kind, admission.context)
 
     def cycle_key(self, admission: Admission) -> str | None:
         if admission.cycle_id is None:
@@ -295,6 +311,9 @@ class Runtime:
         if self.config.server.auth == "local-dev" and self.config.live_models:
             model = LivePrompts(model, admission, self.content)
         feedback = self.truth.feedback(workflow_id)
+        # A worker from before partial signing may have recorded every proposal at display time.
+        deferred = {(r["run"], r["key"]) for r in feedback if r.get("kind") == "item" and r["selected"] is None}
+        feedback = [r for r in feedback if r.get("kind") != "proposed" or (r["run"], r["key"]) not in deferred]
         if feedback or self.config.truth:
             model = FeedbackPort(model, feedback, self.config.truth is not None, self.edition_truths(admission))
         if isinstance(admission, KnowledgeAdmission):
@@ -307,7 +326,7 @@ class Runtime:
                 verifier=StatementReceiptAdapter(operator, admission.policy, self.truth.submission_time),
                 catalogue=TRUTH_CATALOGUE.slots,
             )
-            rejected = frozenset(r["key"] for r in feedback if r.get("kind") == "item" and not r["selected"])
+            rejected = frozenset(r["key"] for r in feedback if r.get("kind") == "item" and r["selected"] is False)
             seal = EditionSealNode(self.content, admission.rights, lambda _: admission.source_facts, rejected=rejected)
 
             def remember(decision):
@@ -322,6 +341,17 @@ class Runtime:
                 rubric=admission.rubric, policy=admission.policy, record_decision=remember,
                 offline_inbox=self.inbox, workflow_version=WORKFLOW_VERSION, tracer=self.scorer,
             )
+            original_route = workload.steps["route_day"]
+
+            def route_day(state, runtime):
+                update = original_route(state, runtime)
+                pending_routes = {DayRoute.QUIET_DAY: DayRoute.REPORT, DayRoute.UNAVAILABLE: DayRoute.PARTIAL}
+                if (update["day_route"] in pending_routes
+                        and self.content.get(state["prior_edition"], EditionDraft).pending_update):
+                    return {"day_route": pending_routes[update["day_route"]]}
+                return update
+
+            workload = replace(workload, steps={**workload.steps, "route_day": route_day})
         elif isinstance(admission, OpportunityAdmission):
             seen = {r["key"] for r in feedback if r.get("kind") == "proposed"}
             workload = build_opportunity(
@@ -347,12 +377,15 @@ class Runtime:
                 return original_review(state, runtime)
             receipt = envelope.receipt
             feedback_rows, updates = [], {}
+            ballot = None
             if receipt.candidate and receipt.candidate.id == REVIEW_PIN:
                 binding = state["interrupt_payload"].binding
                 if codes := review.verify(envelope, binding):
                     return {"decision": None, "refusals": (*state.get("refusals", ()), tuple(codes))}
                 try:
                     ballot = self.content.get(receipt.candidate, ItemReview)
+                    if ballot.research and ballot.research.run != runtime.workflow_run_id:
+                        raise ValueError("The research ballot belongs to a different Knowledge run.")
                     decision, output, updates, feedback_rows = selection(self.content, admission, state, ballot)
                     parent = admission.prior_edition if admission.kind == "knowledge" else admission.edition.edition
                     if (decision != response["decision"] or receipt.subject != ballot.subject
@@ -364,13 +397,33 @@ class Runtime:
             result = original_review(state, runtime)
             if result.get("decision") is None:
                 return result
+            last_choices = {r["key"]: r["selected"] for r in feedback
+                            if r.get("kind") == "item" and r["stage"] == admission.kind}
+            pending_keys = {key for key, selected in last_choices.items() if selected is None}
+            rows = review_items(self.content, admission, state).values() if (
+                admission.kind == "opportunity" or response["decision"] == "reject" or pending_keys
+            ) else ()
             if response["decision"] == "reject":
                 feedback_rows = [
                     {"kind": "item", "key": item.key, "item_id": item.id, "slot": item.slot,
                      "source": item.source, "fingerprint": item.fingerprint, "selected": False,
                      "note": "The owner rejected the whole stage."}
-                    for item in review_items(self.content, admission, state).values()
+                    for item in rows
                 ]
+            elif pending_keys:
+                recorded = {r["key"] for r in feedback_rows}
+                for item in rows:
+                    approved = ballot.choices[item.id].selected is True if ballot else response["decision"] == "approve"
+                    if approved and item.key in pending_keys - recorded:
+                        feedback_rows.append({"kind": "item", "key": item.key, "item_id": item.id, "slot": item.slot,
+                                              "source": item.source, "fingerprint": item.fingerprint,
+                                              "selected": True, "note": ""})
+            if admission.kind == "opportunity":
+                feedback_rows.extend(
+                    {"kind": "proposed", "item_id": item.id, "key": item.key}
+                    for item in rows
+                    if ballot is None or ballot.choices[item.id].selected is not None
+                )
             if feedback_rows:
                 self.truth.remember_items(self.journal.current.get(),
                                           scope_of(self.config.server.namespace, admission.context),
@@ -405,12 +458,6 @@ class Runtime:
         run_key = cycle or f"{runtime.workflow_id}/{runtime.workflow_run_id}"
         title = f"Cycle {admission.cycle_id}" if cycle else runtime.workflow_id
         report = self.reports.write(run_key, title, request.kind, request.phase, snapshot)
-        if admission.kind == "opportunity" and request.phase == "awaiting_review":
-            proposed = [{"kind": "proposed", "item_id": i.id, "key": i.key}
-                        for i in review_items(self.content, admission, state).values()]
-            with closing(self.journal.connect()) as db, db:
-                self.truth.remember_items(db, scope_of(self.config.server.namespace, admission.context),
-                                          runtime.workflow_run_id, admission.kind, proposed)
         if request.phase in {"completed", "failed", "cancelled"}:
             self.truth.record(scope_of(self.config.server.namespace, admission.context), runtime.workflow_run_id,
                               request.kind, state.get("desk_results", ()), snapshot["scores"],
@@ -462,6 +509,8 @@ class Runtime:
     def check(self):
         cycle_stages = set()
         for manifest in self.admissions.values():
+            if manifest.working_context is not None:
+                self.content.get(manifest.working_context, WorkingContext)
             if cycle := self.cycle_key(manifest):
                 stage = (cycle, manifest.kind)
                 if stage in cycle_stages:

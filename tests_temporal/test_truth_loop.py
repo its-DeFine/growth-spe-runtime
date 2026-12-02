@@ -17,6 +17,140 @@ from spe_runtime.v2.operator_intake import Fact, OperatorRegistry, OperatorState
 from spe_runtime.v2.qualified_worker import edition_content
 
 
+def test_partial_review_reoffers_only_pending_signed_input(book, private_knowledge_config):  # noqa: F811
+    from spe_runtime.v2.item_review import Choice, ItemReview, review_items, selection
+    from spe_runtime.v2.knowledge_admission import OfflineKnowledgeInbox
+    from spe_runtime.v2.knowledge_spe import load_and_fetch
+
+    config, _ = private_knowledge_config
+    state = config.parent / json.loads(config.read_text())["state_dir"]
+    content = edition_content(state)
+    now = datetime.now(UTC)
+    choices = {"Keep": True, "Decline": False, "Revisit": None}
+    for text in choices:
+        signed = book.preview({"view": "spe", "kind": "truth", "statement": text, "expires": "7d"}, now)
+        book.submit(signed, now)
+    inbox = OfflineKnowledgeInbox(state / "inbox-snapshots")
+    initial = inbox.admit({"prior_edition": book.admission.prior_edition}, inbox=book.inbox)
+    context = book.admission.context.model_copy(update={"cutoff": now, "learned_cutoff": now})
+    ingest = OperatorIntakeNode(inbox.resolve, content.accept, OperatorRegistry(operators=(book.operator,)),
+                                book.verifier(), TRUTH_CATALOGUE.slots)
+    seal = EditionSealNode(content, book.admission.rights, lambda _: ())
+    full = seal({**initial, **ingest(initial, context=context, model_port=None)}, context=context)
+    original = full["artifact"].pin
+    facts = [content.get(p, Fact) for p in content.get(original, EditionDraft).facts]
+    ballot = ItemReview(subject=original, choices={f.fact_id: Choice(selected=choices[f.value["statement"]],
+                        comment="Check later." if f.value["statement"] == "Revisit" else "") for f in facts})
+    action, kept, _, notes = selection(content, book.admission, full, ballot)
+    assert action == "change" and selection(content, book.admission, full, ballot)[1] == kept
+    assert {(r["selected"], r["note"]) for r in notes} == {(False, ""), (None, "Check later.")}
+    assert [r["statement"] for r in operator_data(content, {"prior_edition": kept}, now)] == ["Keep"]
+    successor = {**initial, "prior_edition": kept}
+    successor.update(load_and_fetch(successor, context=context, content=content, fetch=lambda _: ()))
+    observed = ingest(successor, context=context, model_port=None)
+    assert not observed["statements"]
+    from types import SimpleNamespace
+    from spe_runtime.v2.qualified_worker import Runtime
+    from spe_runtime.v2.routes import DayRoute
+    runtime = Runtime(config)
+    work = runtime.workload(book.admission.model_copy(update={"prior_edition": kept}), "deferred-review")
+    actual_route = work.steps["route_day"]({**successor, **observed}, SimpleNamespace(context=context))
+    assert actual_route["day_route"] is DayRoute.PARTIAL
+    again = seal({**successor, **observed}, context=context)
+    pending, = review_items(content, book.admission, again).values()
+    assert pending.id == next(f.fact_id for f in facts if f.value["statement"] == "Revisit")
+    # A legacy saved boolean ballot has the same wire bytes and resolves the pending change.
+    legacy = {"subject": again["artifact"].pin.model_dump(), "choices": {pending.id: {"selected": True, "comment": ""}}}
+    wire = json.dumps(legacy)
+    approved = ItemReview.model_validate_json(wire)
+    assert approved.model_dump(mode="json") == legacy
+    action, accepted, _, _ = selection(content, book.admission, again, approved)
+    assert action == "approve" and content.get(accepted, EditionDraft).pending_update is None
+    assert {r["statement"] for r in operator_data(content, {"prior_edition": accepted}, now)} == {"Keep", "Revisit"}
+
+
+def test_opportunity_scout_reoffers_pending_and_changed_inputs(private_knowledge_config, authority, monkeypatch):
+    import base64
+    from contextlib import closing
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from spe_runtime.v2.execution import ActivityContext
+    from spe_runtime.v2.interfaces import ReviewerResult, ScoutIdea
+    from spe_runtime.v2.item_review import REVIEW_PIN, Choice, ItemReview, opportunity_item, review_subject, selection
+    from spe_runtime.v2.live_cycle import admit
+    from spe_runtime.v2.live_inputs import opportunity, pin
+    from spe_runtime.v2.live_review import unsigned_review
+    from spe_runtime.v2.qualified_worker import Runtime
+    from spe_runtime.v2.review_authority import signed_message
+    from spe_runtime.v2.routes import FinalReviewOutcome, ReviewerOutcome
+    from spe_runtime.v2.truth_loop import scope_of
+
+    path, original_key = private_knowledge_config
+    runtime = Runtime(path)
+    knowledge = runtime.admissions[original_key].model_copy(update={"cycle_id": "mixed-test"})
+    parent = knowledge.prior_edition
+    # Start at the Opportunity boundary, using the fixture's empty base edition.
+    base = SimpleNamespace(pin=parent, review=pin("fixture-review", "base"))
+    admission = opportunity(runtime.content, knowledge, {"edition_decision": SimpleNamespace(
+        artifact=base, decision=FinalReviewOutcome.APPROVE, approved_digest=parent.sha256)}, {})
+    cfg = json.loads(path.read_bytes())
+    key = admit(path.parent, cfg, {}, admission)
+    path.write_text(json.dumps({**cfg, "admissions": [key]}))
+    runtime = Runtime(path)
+    workflow = runtime.workflow_id(admission)
+    ctx = ActivityContext(admission.context, workflow, "mixed-run", "mixed-step")
+    scouts = tuple(ScoutIdea(idea=pin(name, name), world_digest=parent.sha256, evidence=())
+                   for name in ("decided", "deferred"))
+    requests = []
+
+    def recorded_scout(role, request, **kwargs):
+        requests.append(request)
+        return SimpleNamespace(output={"ideas": [s.model_dump(mode="json") for s in scouts]}, usage=None)
+
+    monkeypatch.setattr(runtime.ledger, "scoped", lambda _: SimpleNamespace(call=recorded_scout))
+    graph = runtime.workload(admission, workflow)
+    state = {**admission.state(), "shortlist": scouts, "challenges": (), "comparisons": ()}
+    state.update(graph.steps["triage"](state, ctx))
+    state["reviewer_result"] = ReviewerResult(outcome=ReviewerOutcome.PASS, findings=())
+    state.update(graph.steps["prepare_review"](state, ctx))
+    subject = review_subject(admission, state)
+    ballot = ItemReview(subject=subject, choices={"decided": Choice(selected=False),
+                                                 "deferred": Choice(selected=None, comment="Review the dates.")})
+    decision, output, _, _ = selection(runtime.content, admission, state, ballot)
+    gate = {**state["interrupt_payload"].model_dump(mode="json"), "workflow": workflow,
+            "run": ctx.workflow_run_id, "admission": key, "subject": subject.model_dump()}
+    receipt, _ = unsigned_review(path, gate, "test-issuer", "test-public-key", decision,
+                                 candidate=runtime.content.put(REVIEW_PIN, ballot), approved_output=output)
+    sig = base64.urlsafe_b64encode(authority[1].sign(signed_message(receipt))).decode().rstrip("=")
+    envelope = receipt.model_copy(update={"signature": sig})
+    ctx = replace(ctx, response={"decision": decision, "envelope": envelope.model_dump_json(by_alias=True)})
+    scope = scope_of(runtime.config.server.namespace, admission.context)
+    with closing(runtime.journal.connect()) as db, db:
+        token = runtime.journal.current.set(db)
+        try:
+            result = graph.steps["final_review"](state, ctx)
+        finally:
+            runtime.journal.current.reset(token)
+        assert result["shortlist"] == () and result["approved_digest"] == output.sha256
+        runtime.truth.freeze(db, "next", scope, None)
+        # A pre-upgrade report might already have marked the deferred idea as proposed.
+        old = opportunity_item(admission, scouts[1])
+        runtime.truth.remember_items(db, scope, ctx.workflow_run_id, "opportunity",
+                                     [{"kind": "proposed", "item_id": old.id, "key": old.key}])
+        runtime.truth.freeze(db, "legacy", scope, None)
+    for run in ("next", "legacy"):
+        next_graph = runtime.workload(admission, run)
+        response = next_graph.steps["buyer_scout"](admission.state(), ctx)
+        assert response["scout_ideas"] == (scouts[1],)
+        assert requests[-1]["earlier_opportunities_as_data"] == ["decided"]
+        note, = (r for r in requests[-1]["owner_item_feedback_as_data"] if r["selected"] is None)
+        assert note["note"] == "Review the dates."
+    changed = admission.model_copy(update={"edition": admission.edition.model_copy(update={
+        "budget_ref": pin("budget", "changed inputs")})})
+    assert runtime.workload(changed, "legacy").steps["buyer_scout"](changed.state(), ctx)["scout_ideas"] == scouts
+
+
 def test_free_text_form_enters_edition_and_leaves_context_at_exact_expiry(book, private_knowledge_config):  # noqa: F811
     config, admitted = private_knowledge_config
     state = config.parent / json.loads(config.read_text())["state_dir"]

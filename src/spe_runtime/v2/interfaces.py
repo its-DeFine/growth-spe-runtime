@@ -180,6 +180,19 @@ class PlanAction(Closed):
     due_at: Time
 
 
+class ProposedTerms(Closed):
+    """Planning suggestions from the editor. An evidence pin is a claim to check, never a verdict."""
+
+    proposal: ID
+    goal_id: ID
+    owner: ID | None
+    cost: NonNegDecimal | None
+    currency: ID | None
+    offer_ref: Pin | None
+    stop_rule: ID
+    actions: tuple[PlanAction, ...] = Field(max_length=12)
+
+
 class PlanIdea(Closed):
     idea: Pin
     goal_id: ID
@@ -319,6 +332,7 @@ class KnowledgeState(
 
 
 class ShortlistUpdate(TypedDict, total=False):
+    proposed_terms: dict[ID, ProposedTerms]
     scout_ideas: Annotated[tuple[ScoutIdea, ...], merge_scouts]
     shortlist: tuple[ScoutIdea, ...]
     usage: UsageLedger

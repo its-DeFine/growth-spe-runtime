@@ -33,6 +33,10 @@ Temporal saves progress at each stage so a run can pause for review and resume a
 
 ## Start here
 
+In the browser, Knowledge shows the source claims and agent proposals, their citations and your saved choices. Choose **Go to the next stage** to send the accepted facts and the proposals marked **Yes** to Opportunity. Opportunity uses those proposals as research leads and keeps their source checks and your comments. [Review a cycle in the browser](docs/LIVE-RUN.md#confirm-research-stages-from-the-artifact).
+
+- [Review source choices and guide future research](docs/LIVE-RUN.md#review-source-choices-and-give-the-next-run-guidance). Rate what the agents show, check a hunch against sources, or sign a premise for the next Knowledge edition.
+- [Run one private cycle](docs/LIVE-RUN.md#current-private-cycle-with-an-external-signer) with signed operator input, agent-drafted proposals and individual human decisions.
 - [Developer overview and offline demo](docs/OVERVIEW.md) — follow one cycle and try the captioning example using only Python and the included sample data.
 - [Native worker guide](docs/TEMPORAL-NEXT.md) — install the locked dependencies, prepare private inputs, submit a signed review and recover a run. The command is `spe-temporal`.
 - [Live run guide](docs/LIVE-RUN.md), [truth loop](docs/TRUTH-LOOP.md) and [item review and memory](docs/REVIEW-AND-MEMORY.md) — run a real cycle, tell the runtime what is true, and review items one by one.

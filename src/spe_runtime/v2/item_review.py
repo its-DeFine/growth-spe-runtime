@@ -1,11 +1,16 @@
 """A selection is pinned in the existing signed receipt. The worker rebuilds its exact output."""
 
-from dataclasses import dataclass
-from json import dumps
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from hashlib import sha256
+from json import dumps, loads
+
+from pydantic import Field, field_validator, model_validator
 
 from ..contracts import canonical, digest
-from .contracts import ID, Closed, Pin
+from .contracts import ID, Closed, Hash, Pin, is_none
 from .execution import Replace
+from .interfaces import ProposedFact
 from .knowledge_edition import (
     CoverageTable,
     EditionDraft,
@@ -15,17 +20,47 @@ from .knowledge_edition import (
     narrow_edition,
     value_fingerprint,
 )
+from .knowledge_intake import PinnedInputUnavailable
+from .operator_intake import Fact
+from .run_report import safe_url
 from .truth_loop import checked_note
 
 
 class Choice(Closed):
-    selected: bool
+    selected: bool | None
     comment: str = ""
+
+
+class ResearchRow(ProposedFact):
+    id: Hash
+    selected: bool | None
+    source_check: tuple[str, ...] = ()
+    comment: str = ""
+    headline: str | None = None
+
+    @field_validator("comment")
+    @classmethod
+    def validate_comment(cls, value):
+        return checked_note(value) if value else ""
+
+
+class ResearchPacket(Closed):
+    cycle: ID
+    run: ID
+    draft_digest: Hash
+    rows: tuple[ResearchRow, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_rows(self):
+        if len({row.id for row in self.rows}) != len(self.rows):
+            raise ValueError("A research proposal occurs twice in this ballot.")
+        return self
 
 
 class ItemReview(Closed):
     subject: Pin
     choices: dict[ID, Choice]
+    research: ResearchPacket | None = Field(default=None, exclude_if=is_none)
 
 
 REVIEW_PIN = "item-review"
@@ -39,10 +74,50 @@ class ReviewItem:
     fingerprint: str
     key: str
     description: str
+    source_links: tuple[tuple[str, str], ...] = ()
 
 
 def show_value(value):
     return value if isinstance(value, str) else dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def observation_links(content, fact):
+    if fact.provenance != "sourced" or not fact.fact_id.startswith("observation:"):
+        return ()
+    raw = content.read(Pin(id="observation", version="1", sha256=fact.source_pin))
+    if sha256(raw).hexdigest() != fact.source_pin:
+        raise PinnedInputUnavailable("Public source record differs from its pin")
+    record = loads(raw)["record"]
+    url = record.get("url")
+    url = safe_url(url) if isinstance(url, str) else None
+    if not url:
+        return ()
+    feed = fact.fact_id.split(":", 2)[1]
+    return ((f"{feed}/{record['record_id']}", url),)
+
+
+def opportunity_links(content, supported, scout, body):
+    ident = scout.idea.id
+    refs = set(scout.evidence)
+    terms = body.get("proposed_terms", {}).get(ident, {})
+    for action in terms.get("actions", ()):
+        refs.update(Pin.model_validate(p) for p in action["evidence_refs"])
+    for criterion in body.get("criteria", {}).get(ident, ()):
+        refs.update(Pin.model_validate(p) for p in criterion["evidence"])
+    reasons = body.get("bodies", {}).get(ident, {})
+    cited_ids = {fid for rows in reasons.values() for reason in rows for fid in reason["facts"]}
+    links = set()
+    for p in supported:
+        if not p.id.startswith("observation:") or (p not in refs and p.id not in cited_ids):
+            continue
+        try:
+            fact = content.get(p, Fact)
+            if fact.fact_id == p.id:
+                links.update(observation_links(content, fact))
+        except (PinnedInputUnavailable, FileNotFoundError):
+            # Older admissions can carry only the fact references visible in the row.
+            continue
+    return tuple(sorted(links))
 
 
 def opportunity_item(admission, scout):
@@ -60,15 +135,39 @@ def opportunity_item(admission, scout):
         "currency": admission.edition.budget_currency,
         "rules": sorted((r.id, r.lever, r.text) for r in admission.rules.rules),
     }
+    if admission.edition.offer_evidence is not None:
+        inputs["signed_offers"] = admission.edition.offer_evidence
     fingerprint = digest(inputs)
     source = ", ".join(p[0] for p in evidence) or "No verified evidence"
     return ReviewItem(ident, ident, source, fingerprint, digest([ident, fingerprint]),
                       terms.proposal if terms else ident)
 
 
+def describe_proposal(terms, route, facts):
+    lines = [f"{terms['proposal']} · {route}",
+             f"Goal {terms['goal_id']} · proposed cost {terms['cost']} {terms['currency']} · owner {terms['owner']}",
+             f"Stop: {terms['stop_rule']}"]
+    offer = terms.get("offer_ref")
+    lines.append(f"Signed offer: {facts.get(offer['id'], 'Unverified')} [{offer['id']}]"
+                 if offer else "Signed offer: unknown")
+    for action in terms["actions"]:
+        refs = ", ".join(p["id"] for p in action["evidence_refs"])
+        lines.append(f"{action['order']}. {action['action']} · {action['measure']} {action['target']} "
+                     f"· due {action['due_at']} · evidence {refs}")
+    return "\n".join(lines)
+
+
 def review_items(content, admission, state):
     if admission.kind == "opportunity":
-        return {s.idea.id: opportunity_item(admission, s) for s in state["shortlist"]}
+        rows = {}
+        body = state["draft_body"]
+        for scout in state["shortlist"]:
+            row = opportunity_item(admission, scout)
+            links = opportunity_links(content, admission.edition.supported_facts, scout, body)
+            if terms := body.get("proposed_terms", {}).get(row.id):
+                row = replace(row, description=describe_proposal(terms, body["routes"][row.id], body["supported_facts"]))
+            rows[row.id] = replace(row, source_links=links)
+        return rows
     if admission.kind != "knowledge":
         raise ValueError("Item review is available for facts and opportunities.")
     draft = content.get(state["artifact"].pin, EditionDraft)
@@ -77,11 +176,14 @@ def review_items(content, admission, state):
     for change in delta.changes:
         fact = change.after
         words = show_value(fact.value)
+        if fact.treasury:
+            words += f" {fact.treasury.unit} through {fact.treasury.until.isoformat()}"
         if change.before:
             words = f"{show_value(change.before.value)} ({change.before.status}) → {words}"
         items[fact.fact_id] = ReviewItem(
             fact.fact_id, fact.slot, fact_source(content, fact), value_fingerprint(fact),
             fact_review_key(content, fact), f"{words} ({fact.status})",
+            observation_links(content, fact),
         )
     return items
 
@@ -94,10 +196,24 @@ def review_subject(admission, state):
     raise ValueError("Use the whole-stage review for the plan.")
 
 
+def check_proposed_selection(admission, body, keep):
+    proposed = body.get("proposed_terms", {})
+    chosen = [proposed[k] for k in keep if k in proposed and body["routes"][k] == "good"]
+    if chosen:
+        cost = sum(Decimal(row["cost"]) for row in chosen)
+        if cost > admission.edition.budget:
+            raise ValueError("Selected proposals exceed the signed budget. Keep a smaller selection.")
+        offers = [row["offer_ref"]["sha256"] for row in chosen]
+        if len(offers) != len(set(offers)):
+            raise ValueError("Two selected proposals use the same signed offer. Choose one.")
+
+
 def selected_opportunities(body, keep):
     revised = dict(body)
     for key in ("routes", "revisit_triggers", "criteria", "bodies"):
         revised[key] = {k: v for k, v in body[key].items() if k in keep}
+    if "proposed_terms" in body:
+        revised["proposed_terms"] = {k: v for k, v in body["proposed_terms"].items() if k in keep}
     revised["candidates"] = [r for r in body["candidates"] if r["idea"]["id"] in keep]
     for key in ("comparisons", "challenges", "cases"):
         revised[key] = [r for r in body[key] if r["idea_id"] in keep]
@@ -115,22 +231,31 @@ def selection(content, admission, state, review):
     subject = review_subject(admission, state)
     if review.subject != subject or items.keys() != review.choices.keys():
         raise ValueError("The selection differs from the pending draft.")
+    if review.research and (admission.kind != "knowledge" or review.research.cycle != admission.cycle_id):
+        raise ValueError("The research belongs to a different Knowledge cycle.")
+    research_decided = review.research and any(row.selected is not None for row in review.research.rows)
+    if items and all(c.selected is None for c in review.choices.values()) and not research_decided:
+        raise ValueError("Choose Yes or No for at least one item before signing.")
     keep = set()
     feedback = []
     for ident, choice in review.choices.items():
         if choice.selected:
             keep.add(ident)
         if choice.comment or not choice.selected:
-            note = checked_note(choice.comment)
+            note = checked_note(choice.comment) if choice.comment else ""
             item = items[ident]
             feedback.append({"kind": "item", "key": item.key, "item_id": ident, "slot": item.slot,
                              "source": item.source, "fingerprint": item.fingerprint,
                              "selected": choice.selected, "note": note})
+    if admission.kind == "opportunity":
+        check_proposed_selection(admission, state["draft_body"], keep)
     if len(keep) == len(items):
         return "approve", subject, {}, feedback
     if admission.kind == "knowledge":
         artifact = state["artifact"]
-        revised = narrow_edition(content, content.get(subject, EditionDraft), keep, admission.context.cutoff)
+        pending = frozenset(k for k, choice in review.choices.items() if choice.selected is None)
+        revised = narrow_edition(content, content.get(subject, EditionDraft), keep, admission.context.cutoff,
+                                 pending=pending)
         pin = content.put("knowledge-edition", revised)
         coverage = content.get(revised.coverage, CoverageTable).rows
         view = state["edition_view"].model_copy(update={

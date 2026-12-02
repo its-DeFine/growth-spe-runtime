@@ -1,0 +1,217 @@
+"""Exercise the final artifact's actual loopback form with a disposable draft."""
+
+import json
+import re
+from contextlib import contextmanager
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from spe_runtime.v2 import review_form
+from spe_runtime.v2.factbook_form import FormServer
+from spe_runtime.v2.interfaces import PlanDraft
+from spe_runtime.v2.item_review import ReviewItem
+from spe_runtime.v2.live_inputs import pin
+from spe_runtime.v2.qualified_worker import edition_content, private_dir
+
+
+@pytest.fixture
+def book(tmp_path):
+    state = private_dir(tmp_path / 'state')
+    private_dir(state / 'content')
+    runtime = SimpleNamespace(state=state, content=edition_content(state),
+                              config=SimpleNamespace(temporal_ui_base='http://localhost:8233',
+                                                     server=SimpleNamespace(namespace='default')))
+    ref = pin('public-release', 'sample evidence')
+    row = ReviewItem('release', 'release version', 'public release', 'a' * 64, 'b' * 64,
+                     'version 1 (supported)', (('Release', 'https://example.org/v1'),))
+    book = object.__new__(review_form.PendingReview)
+    book.__dict__.update(
+        config=tmp_path / 'config.json', runtime=runtime, admission=SimpleNamespace(kind='knowledge', cycle_id='cycle'),
+        items={row.id: row}, subject=ref, pending={'run': 'run', 'workflow': 'research/example'}, state={}, artifact_click=True,
+        draft_fields={'keep-0': 'no', 'note-0': 'Check date'}, draft_notice='', research=None,
+        review_scope='b' * 64, draft_path=state / 'claim-review-draft.json',
+        record=AsyncMock(), submit=AsyncMock(return_value='Recorded change.'),
+    )
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, matching_key
+
+    book.draft_path.write_text(Draft(scope=book.review_scope, cycle='cycle', choices={
+        matching_key(row): DraftChoice(selected=False, comment='Check date'),
+    }).model_dump_json())
+    return book
+
+
+@contextmanager
+def serve(book):
+    with FormServer(book, 0, review_form.ReviewHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with httpx.Client(base_url=server.origin + server.prefix, headers={'Origin': server.origin},
+                              trust_env=False) as client:
+                yield client
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize('stage', ['knowledge', 'opportunity'])
+def test_artifact_items_pin_explicit_post_and_retain_edited_choices(book, stage):
+    book.admission.kind = stage
+    data = {'draft': book.subject.sha256, 'keep-0': 'no', 'note-0': 'Check date'}
+    with serve(book) as client:
+        html = client.get('').raise_for_status().text
+        assert 'href="http://localhost:8233/namespaces/default/workflows/research%2Fexample/run/history"' in html
+        if stage == 'knowledge':
+            data['research-digest'] = re.search(r'name="research-digest" value="([0-9a-f]+)"', html)[1]
+        assert 'Go to the next stage' in html and 'value="advance"' in html and 'value="reject"' in html
+        assert 'value="no" selected' in html and 'Check date' in html
+        assert 'version 1' in html and 'https://example.org/v1' in html
+        assert 'scripts/review.sh' not in html
+        assert client.get('submit?action=advance').status_code == 404
+        assert client.post('submit', data={**data, 'action': 'all'}).raise_for_status().text.count('value="yes" selected') == 1
+        for altered in ({'Origin': 'https://other.test'}, {'Host': 'other.test'}):
+            assert client.post('submit', data={**data, 'action': 'advance'}, headers=altered).status_code == 403
+        assert client.post('submit', data={**data, 'action': 'advance', 'draft': 'c' * 64}).status_code == 400
+        assert client.post('submit', data={**data, 'action': 'advance', 'keep-0': 'pending'}).status_code == 400
+        assert client.post('submit', data={**data, 'action': 'sign'}).status_code == 400
+        book.record.assert_not_awaited()
+        book.submit.assert_not_awaited()
+        edited = {**data, 'action': 'advance', 'keep-0': 'yes', 'note-0': 'Keep the date.'}
+        assert 'Decision recorded' in client.post('submit', data=edited).raise_for_status().text
+        choice = book.submit.await_args.args[0]['release']
+        assert choice.selected is True and choice.comment == 'Keep the date.'
+        assert 'Decision recorded' in client.post('submit', data={'draft': book.subject.sha256, 'action': 'reject'}).text
+        book.record.assert_awaited_once_with('reject', None, None)
+
+
+def test_artifact_plan_shows_the_pinned_plan_and_decides_the_whole_plan(book):
+    ref = book.subject.model_dump()
+    draft = PlanDraft.model_validate_json(json.dumps({
+        'schema': 'spe.plan.v1', 'dated_at': '2026-12-01T00:00:00Z', 'world_digest': 'c' * 64,
+        'goal_id': 'verify', 'unknown_slots': 0, 'rejected_count': 0, 'research': [], 'limits': [],
+        'rejection_reasons': [], 'operator_fact_refs': [], 'decision_line': [{'idea_id': ref['id']}],
+        'ideas': [{'idea': ref, 'goal_id': 'verify', 'reasons': [ref], 'against_reasons': [],
+                   'cost': '0', 'budget': '5', 'currency': 'USD', 'owner': 'reviewer', 'stop_rule': 'after one check',
+                   'actions': [{'order': 1, 'action': 'Read <release>', 'evidence_refs': [ref],
+                                'measure': 'versions', 'target': '1', 'due_at': '2026-12-04T00:00:00Z'}]}],
+    }))
+    book.admission.kind = 'plan'
+    book.subject = book.runtime.content.put('plan', draft)
+    book.plan = book.runtime.content.get(book.subject, PlanDraft)
+    book.items = {}
+    with serve(book) as client:
+        html = client.get('').raise_for_status().text
+        assert all(value in html for value in ('Finish review', 'Reject plan', 'Read &lt;release&gt;',
+                                               'after one check', '0 USD', 'public-release', '2026-12-04'))
+        assert 'no new or changed items' not in html and 'Accept all' not in html
+        assert client.post('submit', data={'draft': book.subject.sha256, 'action': 'advance', 'keep-0': 'yes'}).status_code == 400
+        book.record.assert_not_awaited()
+        for action, decision, output in [('advance', 'approve', book.subject), ('reject', 'reject', None)]:
+            result = client.post('submit', data={'draft': book.subject.sha256, 'action': action})
+            assert 'Decision recorded' in result.raise_for_status().text
+            book.record.assert_awaited_with(decision, None, output)
+        book.submit.assert_not_awaited()
+
+
+def test_artifact_link_only_clears_its_own_descriptor(book):
+    path = book.runtime.state / 'artifact-review.json'
+    with FormServer(book, 0, review_form.ReviewHandler) as server:
+        url = server.origin + server.prefix
+        with review_form.artifact_link(book, url):
+            descriptor = json.loads(path.read_bytes())
+            assert descriptor == {'cycle': 'cycle', 'stage': 'knowledge', 'run': 'run',
+                                  'subject': book.subject.sha256, 'url': url}
+            assert path.stat().st_mode & 0o777 == 0o600
+        assert json.loads(path.read_bytes()) == {**descriptor, 'url': None}
+        with review_form.artifact_link(book, url):
+            newer = {**descriptor, 'stage': 'opportunity', 'url': None}
+            path.write_text(json.dumps(newer))
+        assert json.loads(path.read_bytes()) == newer
+
+
+def test_artifact_requires_the_configured_local_signer():
+    from conftest import CLONE
+
+    from spe_runtime.v2.runtime_config import ReviewSigner, RuntimeConfig
+
+    config = RuntimeConfig.model_validate_json((CLONE / 'deploy/local-live/runtime.json').read_bytes())
+    script = str(CLONE / 'scripts/sign_local.sh')
+    for command in (None, ('scripts/sign_local.sh',), ('/tmp/external-review-signer',), (script, 'argument'), (script,)):
+        signer = ReviewSigner(issuer='test-owner', key_id='fixture', sign_with=command) if command else None
+        bound = config.model_copy(update={'review_signer': signer})
+        if command == (script,):
+            review_form.require_artifact_signer(bound)
+        else:
+            with pytest.raises(ValueError, match='local software signer'):
+                review_form.require_artifact_signer(bound)
+
+
+def test_knowledge_form_signs_each_displayed_desk_choice_and_refuses_a_changed_snapshot(book):
+    from urllib.parse import urlencode
+
+    from spe_runtime.v2.claim_preview import Draft, DraftChoice, proposal_key
+    from spe_runtime.v2.interfaces import ProposedFact
+
+    scope = 'b' * 64
+    book.review_scope = scope
+    book.draft_path = book.runtime.state / 'claim-review-draft.json'
+    rows, saved = [], {}
+    for i in range(28):
+        desk = ('livepeer', 'spe', 'world_technology')[i // 10]
+        fact = ProposedFact(statement=f'Fixture proposal {i} <as written>', source=f'https://example.org/record/{i}')
+        key = proposal_key('cycle', desk, fact)
+        rows.append((desk, fact, key))
+        saved[key] = DraftChoice(selected=i < 23, comment=f'Saved fixture note {i}')
+    desk_path = book.runtime.state / 'claim-review-desk-results.json'
+    desk_data = {'cycle': 'cycle', 'desk_results': [
+        {'desk': name, 'coverage': {'scope': 'sample', 'status': 'partial', 'missing': []}, 'fact_ids': [],
+         'proposals': [fact.model_dump() for desk, fact, _ in rows if desk == name]}
+        for name in ('livepeer', 'spe', 'world_technology')], 'proposal_notes': {rows[0][2]: 'Check exact wording.'}}
+    desk_path.write_text(json.dumps(desk_data))
+    book.draft_path.write_text(Draft(scope=scope, cycle='cycle', choices={}, desk_choices=saved).model_dump_json())
+    before = book.draft_path.read_bytes()
+    with serve(book) as client:
+        html = client.get('').raise_for_status().text
+        assert 'Fixture proposal 27 &lt;as written&gt;' in html
+        assert 'Check exact wording.' in html and 'Saved fixture note 23' in html
+        assert html.count('data-desk-choice') >= 28 and '23</output> of 28' in html
+        assert re.findall(r'<button type="button" data-select-proposals="(yes|no)" hidden>(.*?)</button>', html) == [
+            ('yes', 'Select all proposals'), ('no', 'Select none'),
+        ]
+        snapshot = re.search(r'name="research-digest" value="([0-9a-f]+)"', html)[1]
+        data = {'action': 'advance', 'draft': book.subject.sha256, 'research-digest': snapshot,
+                'keep-0': 'pending', 'note-0': ''}
+        for i, (_, _, key) in enumerate(rows):
+            data[f'desk-{key}'] = 'no' if i < 2 else 'yes' if i < 23 else 'pending'
+            data[f'desk-note-{key}'] = ('Έλεγξε τη μέτρηση. ' * 180).strip()
+        assert len(urlencode(data)) > 256_000
+        none = {**data, **{f'desk-{key}': 'no' for _, _, key in rows}}
+        page = client.post('submit', data={**none, 'action': 'all'}).raise_for_status().text
+        assert '0</output> of 28' in page and page.count('value="no" selected') == 28
+        assert client.post('submit', data={**data, 'research-digest': ''}).status_code == 400
+        partial = data.copy()
+        del partial[f'desk-{rows[6][2]}']
+        assert client.post('submit', data=partial).status_code == 400
+        assert client.post('submit', data={**data, 'desk-injected': 'yes'}).status_code == 400
+        assert client.post('submit', data={**data, 'research-digest': '0' * 64}).status_code == 400
+        desk_data['proposal_notes'][rows[0][2]] = 'New source check.'
+        desk_path.write_text(json.dumps(desk_data))
+        stale = client.post('submit', data=data)
+        assert stale.status_code == 400 and 'changed' in stale.text.lower()
+        book.submit.assert_not_awaited()
+        refreshed = client.get('').raise_for_status().text
+        data['research-digest'] = re.search(r'name="research-digest" value="([0-9a-f]+)"', refreshed)[1]
+        assert 'New source check.' in refreshed and data['research-digest'] != snapshot
+        assert 'Decision recorded' in client.post('submit', data=data).raise_for_status().text
+        choices, packet = book.submit.await_args.args
+        assert choices['release'].selected is None
+        assert packet.run == 'run' and packet.cycle == 'cycle' and packet.draft_digest == data['research-digest']
+        assert [r.selected for r in packet.rows] == [False] * 2 + [True] * 21 + [None] * 5
+        assert [r.id for r in packet.rows] == [key for _, _, key in rows]
+        assert all(r.comment == data[f'desk-note-{r.id}'] for r in packet.rows)
+        assert 'New source check.' in packet.rows[0].source_check
+        assert book.draft_path.read_bytes() == before

@@ -133,7 +133,15 @@ class TruthIntakeConfig(Closed):
     sign_with: Annotated[tuple[str, ...], Field(min_length=1)]
 
 
+class ReviewSigner(Closed):
+    issuer: ID
+    key_id: ID
+    sign_with: Annotated[tuple[str, ...], Field(min_length=1)]
+
+
 class RuntimeConfig(Closed):
+    source_catalog: Literal["livepeer-7", "ecosystem-25"] = "livepeer-7"
+    review_signer: ReviewSigner | None = None
     truth: TruthIntakeConfig | None = None
     state_dir: str
     server: Server

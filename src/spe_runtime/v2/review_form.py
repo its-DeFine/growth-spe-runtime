@@ -2,10 +2,15 @@
 
 import argparse
 import asyncio
+import base64
 import fcntl
+import hashlib
 import json
 import os
+import shlex
 import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from html import escape
 from pathlib import Path
@@ -14,17 +19,53 @@ from temporalio.client import WorkflowExecutionStatus
 from temporalio.exceptions import TemporalError
 
 from ..contracts import digest
-from .factbook_form import FormHandler, FormServer, page
-from .item_review import REVIEW_PIN, Choice, ItemReview, review_items, review_subject, selection
+from .factbook_form import FormHandler, FormServer, fields, page
+from .interfaces import PlanDraft
+from .item_review import (
+    REVIEW_PIN,
+    Choice,
+    ItemReview,
+    ResearchPacket,
+    ResearchRow,
+    check_proposed_selection,
+    review_items,
+    review_subject,
+    selection,
+)
 from .live_review import sign_review, unsigned_review
 from .native_state import decode
 from .native_workflow import SPEWorkflow
 from .qualified_worker import Runtime, deliver_review, private_dir, write_immutable
+from .receipt_verifier import HUMAN_TO_RECEIPT
 from .review_authority import SignedReviewReceipt
-from .truth_loop import checked_note
+from .run_report import replace_file, temporal_link
+from .truth_loop import checked_note, scope_of
+
+MACOS_OPEN = "/usr/bin/open" if sys.platform == "darwin" else None
+LOCAL_SIGNER = Path(__file__).resolve().parents[3] / "scripts/sign_local.sh"
+CHOICES = {"pending": None, "yes": True, "no": False}
+COUNT_SCRIPT = """const form = document.querySelector('#research-count').form;
+const choices = form.querySelectorAll('[data-desk-choice]');
+function updateCount() {
+    form.querySelector('#research-count').value = [...choices].filter(c => c.value === 'yes').length;
+}
+for (const button of form.querySelectorAll('[data-select-proposals]')) {
+    button.hidden = false;
+    button.addEventListener('click', () => {
+        for (const choice of choices) choice.value = button.dataset.selectProposals;
+        updateCount();
+    });
+}
+form.addEventListener('change', updateCount);
+window.addEventListener('pageshow', updateCount);"""
 
 
-async def confirm_result(handle, stage, receipt_id, output):
+def require_artifact_signer(config):
+    if not config.review_signer or config.review_signer.sign_with != (str(LOCAL_SIGNER),):
+        raise ValueError("Artifact decisions require this runtime's configured local software signer.")
+
+
+async def confirm_result(handle, stage, receipt_id, output, decision=None):
     # Completed stages release their worker. Temporal retains their return value.
     try:
         values = decode(await asyncio.wait_for(handle.result(follow_runs=False), timeout=15))
@@ -35,16 +76,27 @@ async def confirm_result(handle, stage, receipt_id, output):
         raise ValueError("The signed receipt is saved. Acceptance is pending. Check the report.") from None
     if stage == "knowledge":
         record = values.get("edition_decision")
-        if (record and record.receipt_id == receipt_id and record.artifact.pin == output
-                and record.approved_digest == output.sha256 and record.artifact.review):
+        if record and record.receipt_id == receipt_id:
+            if decision == "reject" and record.decision == "reject" and record.approved_digest is None:
+                return
+            if (output and record.artifact.pin == output
+                    and record.approved_digest == output.sha256 and record.artifact.review):
+                return
+    elif values.get("receipt_id") == receipt_id:
+        if decision == "reject":
+            if values.get("decision") == "reject" and values.get("approved_digest") is None:
+                return
+        elif stage == "plan":
+            row = values.get("owner_plan")
+            if values.get("decision") == "approve" and row and row.payload_sha256 == output.sha256:
+                return
+        elif values.get("committed_digest") == output.sha256:
             return
-    elif values.get("receipt_id") == receipt_id and values.get("committed_digest") == output.sha256:
-        return
     raise ValueError("The completed stage did not accept this signed output.")
 
 
 class PendingReview:
-    def __init__(self, config, runtime, pending, issuer, key_id, command):
+    def __init__(self, config, runtime, pending, issuer, key_id, command, *, artifact_click=False):
         self.config, self.runtime = config, runtime
         if self.runtime.config.server.auth != "local-dev":
             raise ValueError("Item review needs the local Temporal server.")
@@ -53,6 +105,12 @@ class PendingReview:
         if self.runtime.workflow_id(self.admission) != pending["workflow"]:
             raise ValueError("The waiting workflow differs from this admission.")
         self.done = False
+        self.artifact_click = artifact_click
+        self.research = None
+        self.review_scope = scope_of(self.runtime.config.server.namespace, self.admission.context)
+        self.draft_path = self.runtime.state / "claim-review-draft.json"
+        self.draft_fields = {}
+        self.draft_notice = ""
 
     async def handle(self):
         client = await self.runtime.config.server.connect()
@@ -65,19 +123,60 @@ class PendingReview:
                 or gate.payload["binding"] != self.pending["binding"]):
             raise ValueError("This stage is no longer waiting for this decision.")
         self.state = decode(await handle.query(SPEWorkflow.state, rpc_timeout=timedelta(seconds=5)))
-        self.subject = review_subject(self.admission, self.state)
+        self.subject = (self.state["artifact"].pin if self.admission.kind == "plan"
+                        else review_subject(self.admission, self.state))
         if (self.subject.model_dump() != self.pending["subject"]
                 or self.subject.sha256 != gate.payload["binding"]["artifact_digest"]):
             raise ValueError("The waiting draft differs from the report.")
         self.gate = gate
-        self.items = review_items(self.runtime.content, self.admission, self.state)
+        self.items = {} if self.admission.kind == "plan" else review_items(self.runtime.content, self.admission, self.state)
+        if self.artifact_click and self.admission.kind == "plan":
+            self.plan = self.runtime.content.get(self.subject, PlanDraft)
         return self
 
-    async def submit(self, choices):
+    def load_draft(self, path):
+        from .claim_preview import suggestions
+
+        choices, unmatched = suggestions(path, self.items, scope=self.review_scope)
+        for n, ident in enumerate(self.items):
+            if ident in choices:
+                row = choices[ident]
+                self.draft_fields[f"keep-{n}"] = {True: "yes", False: "no", None: "pending"}[row.selected]
+                self.draft_fields[f"note-{n}"] = row.comment
+        if self.artifact_click:
+            self.draft_notice = (f"Loaded saved choices or feedback for {len(choices)} matching facts. "
+                                 "You can edit them here.")
+        else:
+            self.draft_notice = (f"Unsigned draft: {len(choices)} matching choices or notes, "
+                                 f"{unmatched} unmatched. Review and edit before signing.")
+
+    def refresh_research(self):
+        from .research_choices_summary import formal_desk_choices
+
+        self.research = formal_desk_choices(self.runtime.state, scope=self.review_scope, cycle=self.admission.cycle_id,
+                                            draft_path=self.draft_path)
+        self.draft_fields.clear()
+        self.draft_notice = ""
+        if self.draft_path.is_file():
+            self.load_draft(self.draft_path)
+
+    async def submit(self, choices, research=None):
         content = self.runtime.content
-        ballot = ItemReview(subject=self.subject, choices=choices)
+        ballot = ItemReview(subject=self.subject, choices=choices, research=research)
         decision, output, _, _ = selection(content, self.admission, self.state, ballot)
         candidate = content.put(REVIEW_PIN, ballot)
+        await self.record(decision, candidate, output)
+        kept = sum(c.selected is True for c in choices.values())
+        pending = sum(c.selected is None for c in choices.values())
+        message = f"Recorded {decision}. Kept {kept} of {len(choices)} items. {pending} pending."
+        if self.research is not None:
+            carried = sum(row.selected is True for row in research.rows) if research else 0
+            message += f" Selected {carried} of {len(self.research.rows)} desk proposals for Opportunity."
+        return message
+
+    async def record(self, decision, candidate, output):
+        if candidate is None and decision == "approve" and self.admission.kind == "opportunity":
+            check_proposed_selection(self.admission, self.state["draft_body"], self.items)
         directory = private_dir(self.runtime.state / "item-reviews")
         name = digest([self.pending["run"], self.gate.token, self.subject.sha256])
         path = directory / (name + ".json")
@@ -91,7 +190,8 @@ class PendingReview:
             gate = None if closed else await handle.query(SPEWorkflow.pending, rpc_timeout=timedelta(seconds=5))
             if path.exists():
                 signed = SignedReviewReceipt.model_validate_json(path.read_bytes())
-                if signed.receipt.candidate != candidate:
+                if (signed.receipt.candidate != candidate or signed.receipt.decision != HUMAN_TO_RECEIPT[decision]
+                        or signed.receipt.approved_output != output):
                     raise ValueError("A different selection was already signed for this review. Check the report.")
             else:
                 if gate != self.gate:
@@ -100,68 +200,221 @@ class PendingReview:
                     self.config, self.pending, self.issuer, self.key_id, decision,
                     candidate=candidate, approved_output=output,
                 )
+                print(f"Decision {decision} · {self.admission.kind} · {self.pending['run']}\n"
+                      f"Draft {self.subject.sha256}\n"
+                      f"Item selection {candidate.sha256 if candidate else 'whole stage'}\n"
+                      f"Approved output {output.sha256 if output else 'none'}", file=sys.stderr, flush=True)
                 signed = sign_review(unsigned, verifier, self.command)
                 write_immutable(path, signed.model_dump_json(by_alias=True).encode())
             if gate == self.gate:
                 await deliver_review(handle, gate, decision, signed.model_dump_json(by_alias=True))
-            await confirm_result(handle, self.admission.kind, signed.receipt_id, output)
+            await confirm_result(handle, self.admission.kind, signed.receipt_id, output, decision)
             self.done = True
-            return f"Recorded {decision}. Kept {sum(c.selected for c in choices.values())} of {len(choices)} items."
+
+
+def claim_text(book, item):
+    if book.admission.kind == "knowledge":
+        text = item.description.removesuffix(" (supported)")
+        status = " (marked supported by this draft)" if text != item.description else ""
+        return f"Proposed claim: {text}{status}"
+    return item.description
+
+
+def plan_details(draft):
+    parts = []
+    for idea in draft.ideas:
+        parts.append(f"<h2>{escape(idea.idea.id)}</h2><p>Goal: {escape(idea.goal_id)} · "
+                     f"Cost: {idea.cost} {escape(idea.currency)} · Owner: {escape(idea.owner)}<br>"
+                     f"Stop: {escape(idea.stop_rule)}</p><ol>")
+        for action in idea.actions:
+            evidence = ", ".join(ref.id for ref in action.evidence_refs)
+            parts.append(f"<li>{escape(action.action)} · {escape(action.measure)}: {action.target} "
+                         f"· due {escape(action.due_at.isoformat())}<br>Evidence: {escape(evidence)}</li>")
+        parts.append("</ol>")
+    parts.append("<details><summary>Full plan</summary><pre>"
+                 f"{escape(draft.model_dump_json(by_alias=True, indent=2))}</pre></details>")
+    return "".join(parts)
+
+
+def decision_controls(value, choice_name, note_name, comment, *, desk=False):
+    options = "".join(f'<option value="{v}"{" selected" if v == value else ""}>{label}</option>'
+                      for v, label in (("pending", "Pending"), ("yes", "Yes · accept"), ("no", "No · decline")))
+    attribute = " data-desk-choice" if desk else ""
+    return (f'<label>Decision<select name="{choice_name}"{attribute}>{options}</select></label>'
+            f'<label>Feedback (optional)<textarea name="{note_name}" maxlength="4000">'
+            f'{escape(comment)}</textarea></label>')
+
+
+def research_section(research, data):
+    from .claim_preview import citation_html, desk_name
+
+    parts = [f'<input type="hidden" name="research-digest" value="{research.digest}">',
+             '<h2>Desk proposals for Opportunity</h2>',
+             ('<p>Choose Yes to send a proposal, its source checks, and your feedback to Opportunity as research. '
+              'No and Pending stay in your private review. These choices are separate from the fact book.</p>')]
+    if research.rows:
+        parts.append('<button type="button" data-select-proposals="yes" hidden>Select all proposals</button> '
+                     '<button type="button" data-select-proposals="no" hidden>Select none</button>')
+    selected = 0
+    for row in research.rows:
+        choice_name, note_name = f"desk-{row.id}", f"desk-note-{row.id}"
+        saved = {True: "yes", False: "no", None: "pending"}[row.selected]
+        value = data.get(choice_name, saved)
+        selected += value == "yes"
+        parts.append(f'<fieldset><legend>{escape(desk_name(row.desk))} desk</legend>'
+                     f'<p>{escape(row.statement)}</p><p>Source: {citation_html(row.source)}</p>')
+        parts.extend(f'<p><strong>Check against source:</strong> {escape(note)}</p>' for note in row.source_check)
+        parts.append(decision_controls(value, choice_name, note_name, data.get(note_name, row.comment), desk=True))
+        parts.append('</fieldset>')
+    parts.append(f'<p><output id="research-count">{selected}</output> of {len(research.rows)} desk proposals '
+                 'will go to Opportunity. With zero selected, Opportunity receives no desk proposals.</p>')
+    parts.append(f'<script>{COUNT_SCRIPT}</script>')
+    return "".join(parts)
 
 
 def review_page(book, data=None, error=""):
-    data = data or {}
-    parts = ['<form method="post" action="submit">',
-             ("<p>Tick the items to keep. Give a reason for each item you leave out. "
-             "You can also comment on a ticked item. The next run receives your comments.</p>")]
-    parts.append(f'<input type="hidden" name="draft" value="{book.subject.sha256}">')
+    data = book.draft_fields if data is None else data
+    stage = book.admission.kind
+    parts = ['<form method="post" action="submit">']
+    if book.research is not None:
+        parts.append("<h2>Source evidence for the fact book</h2>"
+                     "<p>Choose Yes to accept a fact, No to decline it, or Pending to leave it for later.</p>")
+    elif stage != "plan":
+        parts.append("<p>Choose Yes to accept an item, No to decline it, or Pending to review it later. "
+                     "Only Yes items pass to the next stage. You can add feedback to any item.</p>")
+    if book.draft_notice:
+        parts.append(f"<p>{escape(book.draft_notice)}</p>")
+    pinned = f'<input type="hidden" name="draft" value="{book.subject.sha256}">'
+    parts.append(pinned)
     if error:
         parts.append(f'<p role="alert">{escape(error)}</p>')
-    parts.append(f'<p>Stage: {escape(book.admission.kind)} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
+    parts.append(f'<p>Awaiting your decision · {escape(book.admission.kind.title())} · {escape(book.admission.cycle_id or book.pending["run"])}</p>')
+    if book.artifact_click:
+        config = book.runtime.config
+        history = temporal_link(config.temporal_ui_base, config.server.namespace,
+                                book.pending["workflow"], book.pending["run"])
+        if history:
+            parts.append(f'<p><a href="{escape(history, quote=True)}" target="_blank" rel="noreferrer">'
+                         'View this stage in Temporal</a></p>')
     findings = book.state.get("reviewer_result")
     if findings and findings.findings:
         parts.append("<details><summary>Reviewer findings</summary><ul>")
         parts.extend(f"<li>{escape(f.detail)}</li>" for f in findings.findings)
         parts.append("</ul></details>")
+    if book.items:
+        noun = " source facts" if book.research is not None else ""
+        parts.append(f'<button name="action" value="all">Accept all{noun}</button> '
+                     f'<button name="action" value="none">Accept none{noun}</button> '
+                     '<small>These shortcuts change the choices without signing.</small>')
     for n, item in enumerate(book.items.values()):
-        checked = " checked" if data.get(f"keep-{n}") == "yes" else ""
+        value = data.get(f"keep-{n}", "pending")
+        links = " ".join(f'<a href="{escape(url, quote=True)}" target="_blank" rel="noreferrer">'
+                         f'{escape(label)}</a>' for label, url in item.source_links)
         parts.append(
-            f'<fieldset><legend>{escape(item.slot)}</legend><p>{escape(item.description)}</p>'
-            f'<p>Source: {escape(item.source)}</p><label><input style="display:inline;width:auto" '
-            f'type="checkbox" name="keep-{n}" value="yes"{checked}> Keep this item</label>'
-            f'<label>Comment or reason<textarea name="note-{n}" maxlength="4000">'
-            f'{escape(data.get(f"note-{n}", ""))}</textarea></label></fieldset>'
+            f'<fieldset><legend>{escape(item.slot)}</legend><p>{escape(claim_text(book, item))}</p>'
+            f'<p>Source: {escape(item.source)} {links}</p>'
+            + decision_controls(value, f"keep-{n}", f"note-{n}", data.get(f"note-{n}", "")) + '</fieldset>'
         )
-    if not book.items:
+    if book.artifact_click and stage == "plan":
+        parts.append(plan_details(book.plan))
+    elif not book.items and book.research is None:
         parts.append("<p>There are no new or changed items in this draft.</p>")
-    parts.append('<button type="submit">Sign and submit this selection</button></form>')
+    if book.artifact_click:
+        if book.research is not None:
+            if not book.items:
+                parts.append("<p>There are no new or changed source facts.</p>")
+            parts.append(research_section(book.research, data))
+        meaning = {
+            "knowledge": "Continue signs your fact-book decisions and your desk-proposal choices together.",
+            "opportunity": "Continue to Plan with the opportunities you accepted. "
+                           "The cycle ends if there are no actionable opportunities.",
+            "plan": "Finish review approves this whole private plan. Approval records the plan without funding "
+                    "or carrying out its actions.",
+        }
+        advance = "Finish review" if stage == "plan" else "Go to the next stage"
+        parts.append(f'<p>{meaning[stage]}</p><button name="action" value="advance">{advance}</button></form>')
+        parts.append(f'<form method="post" action="submit">{pinned}'
+                     f'<p>Reject the whole {stage} draft to stop this cycle.</p>'
+                     f'<button name="action" value="reject">Reject {stage}</button></form>')
+        return page({"knowledge": "Knowledge review", "opportunity": "Opportunity review", "plan": "Plan review"}[stage],
+                    "".join(parts))
+    parts.append('<button name="action" value="sign">Sign and submit this selection</button></form>')
+    if stage == "knowledge":
+        command = shlex.join([str(Path(__file__).resolve().parents[3] / "scripts/review.sh"),
+                              "preview", "--config", str(book.config.resolve())])
+        parts.append('<details><summary>World notebook and source decisions</summary>'
+                     f'<p>Run this command and open the private link it prints.</p><pre>{escape(command)}</pre></details>')
     return page("Review this draft", "".join(parts))
 
 
-def read_choices(book, data):
+def read_choices(book, data, *, research_decided=False):
     choices = {}
+    pending = []
     fields = dict(data)
     if fields.pop("draft", "") != book.subject.sha256:
         raise ValueError("This form belongs to a different draft.")
     for n, ident in enumerate(book.items):
-        tick = fields.pop(f"keep-{n}", "")
-        if tick not in ("", "yes") or f"note-{n}" not in fields:
+        decision = fields.pop(f"keep-{n}", "")
+        if decision not in CHOICES or f"note-{n}" not in fields:
             raise ValueError("The form is incomplete. Review the items again.")
         comment = fields.pop(f"note-{n}").strip()
-        if not tick and not comment:
-            raise ValueError(f"Give a reason for leaving out {book.items[ident].slot}.")
-        choices[ident] = Choice(selected=bool(tick), comment=checked_note(comment) if comment else "")
+        if decision == "pending":
+            pending.append(book.items[ident].slot)
+        choices[ident] = Choice(selected=CHOICES[decision],
+                                comment=checked_note(comment) if comment else "")
     if fields:
         raise ValueError("The form contains an unknown item.")
+    if pending and len(pending) == len(choices) and not research_decided:
+        raise ValueError(f"{len(pending)} pending: {', '.join(pending)}. Choose Yes or No for at least one item.")
     return choices
 
 
+def read_research(book, fields):
+    rows = []
+    for row in book.research.rows:
+        value = fields.pop(f"desk-{row.id}", "")
+        comment = fields.pop(f"desk-note-{row.id}", None)
+        if value not in CHOICES or comment is None:
+            raise ValueError("The form is missing a desk proposal choice or feedback field. Reload the review.")
+        rows.append(ResearchRow(id=row.id, selected=CHOICES[value], comment=comment.strip(),
+                                statement=row.statement, source=row.source, source_check=row.source_check))
+    if not rows:
+        return None
+    return ResearchPacket(cycle=book.admission.cycle_id, run=book.pending["run"],
+                          draft_digest=book.research.digest, rows=tuple(rows))
+
+
 class ReviewHandler(FormHandler):
+    content_policy = (FormHandler.content_policy + "; script-src 'sha256-"
+                      + base64.b64encode(hashlib.sha256(COUNT_SCRIPT.encode()).digest()).decode() + "'")
+
+    def form_data(self):
+        book = self.server.book
+        if book.research is None:
+            return super().form_data()
+        # A 4,000-character note can need 48,000 bytes after UTF-8 and browser URL encoding.
+        limit = max(256_000, (len(book.items) + len(book.research.rows)) * 48_200 + 1024)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= limit or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise ValueError("Invalid review form data.")
+        return fields(self.rfile.read(length).decode("utf-8"))
+
+    def unavailable(self, reason):
+        self.show(page("Reload Knowledge review", f'<p role="alert">{escape(str(reason))}</p>'
+                       '<p><a href="./">Reload the current choices and sources</a></p>'), 400)
+
     def do_GET(self):
         if self.route() != "":
             self.show(page("Page unavailable", ""), 404)
             return
-        self.show(review_page(self.server.book))
+        book = self.server.book
+        if book.artifact_click and book.admission.kind == "knowledge":
+            try:
+                book.refresh_research()
+            except (OSError, ValueError) as exc:
+                self.unavailable(exc)
+                return
+        self.show(review_page(book))
 
     def do_POST(self):
         if self.route() != "submit" or self.headers.get("Origin") != self.server.origin:
@@ -171,8 +424,44 @@ class ReviewHandler(FormHandler):
         try:
             data = self.form_data()
             book = self.server.book
-            choices = read_choices(book, data)
-            message = asyncio.run(book.submit(choices))
+            if data.get("draft") != book.subject.sha256:
+                if book.artifact_click and book.admission.kind == "knowledge":
+                    self.unavailable("This form belongs to a different Knowledge draft.")
+                    return
+                raise ValueError("This form belongs to a different draft.")
+            action = data.pop("action", "")
+            research = None
+            remaining = dict(data)
+            if book.artifact_click and book.admission.kind == "knowledge" and action != "reject":
+                try:
+                    book.refresh_research()
+                except (OSError, ValueError) as exc:
+                    self.unavailable(exc)
+                    return
+                if remaining.pop("research-digest", "") != book.research.digest:
+                    self.unavailable("The saved choices or source checks changed. Review the current version.")
+                    return
+                research = read_research(book, remaining)
+            if action in ("all", "none") and book.admission.kind != "plan":
+                for n in range(len(book.items)):
+                    data[f"keep-{n}"] = "yes" if action == "all" else "no"
+                self.show(review_page(book, data))
+                return
+            if book.artifact_click and (action == "reject" or (book.admission.kind == "plan" and action == "advance")):
+                if set(data) != {"draft"}:
+                    raise ValueError("This whole-stage decision contains unexpected fields.")
+                decision = "reject" if action == "reject" else "approve"
+                output = book.subject if decision == "approve" else None
+                asyncio.run(book.record(decision, None, output))
+                message = f"Recorded {decision} for {book.admission.kind.title()}."
+            elif action == ("advance" if book.artifact_click else "sign"):
+                decided = research and any(r.selected is not None for r in research.rows)
+                choices = read_choices(book, remaining, research_decided=decided)
+                if research and not decided and not choices:
+                    raise ValueError("All desk proposals are pending. Choose Yes or No for at least one proposal.")
+                message = asyncio.run(book.submit(choices, research) if research else book.submit(choices))
+            else:
+                raise ValueError("Choose an action to continue.")
             self.show(page("Decision recorded", f"<p>{escape(message)}</p>"))
         except ValueError as exc:
             self.show(review_page(self.server.book, data, str(exc)), 400)
@@ -181,50 +470,196 @@ class ReviewHandler(FormHandler):
 
 
 def terminal(book):
-    choices = {}
+    print(f"{book.admission.kind.title()} · awaiting your decision. Yes accepts, No declines, "
+          f"Pending leaves the item for later. Only Yes items pass forward.\nDraft {book.subject.sha256}")
+    if book.draft_notice:
+        print(book.draft_notice)
+    data = {"draft": book.subject.sha256}
+    items = list(book.items.values())
+    for n, item in enumerate(items):
+        data[f"note-{n}"] = book.draft_fields.get(f"note-{n}", "")
+        data[f"keep-{n}"] = book.draft_fields.get(f"keep-{n}", "pending")
+        print(f"\n{n + 1}. {item.slot}\n{claim_text(book, item)}\nSource: {item.source}")
+        for label, url in item.source_links:
+            print(f"  {label}: {url}")
+    while True:
+        for n, item in enumerate(items):
+            print(f"{n + 1}. {item.slot}: {data[f'keep-{n}']}  {data[f'note-{n}']}")
+        command = input("Edit an item by number, accept all/none, sign, or cancel: ").strip().lower()
+        if command in ("cancel", ""):
+            return
+        if command == "sign":
+            try:
+                choices = read_choices(book, data)
+            except ValueError as exc:
+                print(exc)
+                continue
+            print(asyncio.run(book.submit(choices)))
+            return
+        if command in ("all", "none", "accept all", "accept none"):
+            for n in range(len(items)):
+                data[f"keep-{n}"] = "yes" if command in ("all", "accept all") else "no"
+            continue
+        if command in ("y", "n"):  # Successive answers also work in item order.
+            n = next((i for i in range(len(items)) if data[f"keep-{i}"] == "pending"), None)
+            if n is None:
+                print("All items have a decision. Enter an item number to edit it.")
+                continue
+            decision = "yes" if command == "y" else "no"
+        elif command.isascii() and command.isdigit() and len(command) <= 9 and 1 <= int(command) <= len(items):
+            n = int(command) - 1
+            decision = input(f"{items[n].slot} · Yes, No, Pending, or Enter to keep: ").strip().lower()
+            decision = {"y": "yes", "n": "no", "": data[f"keep-{n}"]}.get(decision, decision)
+            if decision not in ("yes", "no", "pending"):
+                print("Choose Yes, No, or Pending.")
+                continue
+        else:
+            print("Enter an item number, all, none, sign, or cancel.")
+            continue
+        data[f"keep-{n}"] = decision
+        note = input("Optional feedback (Enter to keep, - to clear): ").strip()
+        if note:
+            data[f"note-{n}"] = "" if note == "-" else checked_note(note)
+
+
+def describe(book, report):
+    stage = book.admission.kind
+    meaning = {
+        "knowledge": "Approve makes this the fact book used by Opportunity. Reject keeps the previous edition and stops this cycle.",
+        "opportunity": "Approve sends this shortlist to Plan. Reject stops this cycle before planning.",
+        "plan": "Approve records these proposed actions in the private plan. It does not execute or fund them. Reject leaves the plan unapproved.",
+    }
+    print(f"{stage.title()} · {book.admission.cycle_id}\nRun {book.pending['run']}\n"
+          f"Draft {book.subject.sha256}\nReport {report}\n{meaning[stage]}")
     for item in book.items.values():
-        print(f"\n{item.slot}\n{item.description}\nSource: {item.source}")
-        answer = input("Keep this item? [y/n] ").strip().lower()
-        if answer not in ("y", "n"):
-            raise ValueError("Enter y or n. No decision was signed.")
-        note = input("Comment (optional): " if answer == "y" else "Reason for leaving it out: ").strip()
-        choices[item.id] = Choice(selected=answer == "y", comment=checked_note(note) if note or answer == "n" else "")
-    print(f"Keep {sum(c.selected for c in choices.values())} of {len(choices)} items.")
-    if input("Type sign to submit this selection: ") == "sign":
-        print(asyncio.run(book.submit(choices)))
+        print(f"  {item.slot}: {claim_text(book, item)} [{item.source}]")
+        for label, url in item.source_links:
+            print(f"    {label}: {url}")
+    if stage in ("knowledge", "opportunity"):
+        print("To adjust any item or add feedback, use scripts/review.sh items or scripts/review.sh items --cli.")
+    if stage == "plan":
+        for idea in book.state["draft"].ideas:
+            print(f"  {idea.idea.id}: {idea.cost} {idea.currency}; owner {idea.owner}")
+            for action in idea.actions:
+                print(f"    {action.order}. {action.action} · {action.measure} {action.target} · due {action.due_at}")
+                print(f"       Reviewed evidence: {', '.join(ref.id for ref in action.evidence_refs)}")
+    findings = book.state.get("reviewer_result")
+    for finding in findings.findings if findings else ():
+        print(f"  Reviewer: {finding.detail}")
+
+
+def current_review(runtime, requested):
+    current_file = runtime.state / "current.json"
+    if requested and not runtime.config.review_signer and not current_file.exists():
+        return requested, json.loads(requested.read_bytes())
+    current = json.loads((runtime.state / "current.json").read_bytes())
+    if current.get("finished"):
+        raise ValueError("The current cycle has finished.")
+    knowledge = runtime.admissions[current["stages"]["knowledge"]]
+    canonical = runtime.reports.path / digest(runtime.cycle_key(knowledge)) / "pending-review.json"
+    pending = json.loads(canonical.read_bytes())
+    if requested and json.loads(requested.read_bytes()) != pending:
+        raise ValueError("This request differs from the current cycle's waiting stage.")
+    stage = runtime.admissions[pending["admission"]].kind
+    if current["stages"].get(stage) != pending["admission"]:
+        raise ValueError("The pending stage is outside the current cycle.")
+    return canonical, pending
+
+
+@contextmanager
+def artifact_link(book, url):
+    path = book.runtime.state / "artifact-review.json"
+    ready = {"cycle": book.admission.cycle_id, "stage": book.admission.kind, "url": url,
+             "run": book.pending["run"], "subject": book.subject.sha256}
+    replace_file(path, json.dumps(ready))
+    try:
+        yield
+    finally:
+        if path.is_file() and json.loads(path.read_bytes()) == ready:
+            replace_file(path, json.dumps({**ready, "url": None}))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("deploy/local-live/active.json"))
+    parser.add_argument("--action", choices=("show", "items", "approve", "reject"), default="items")
+    base = Path(os.environ.get("SPE_RUNTIME_CONFIG", "deploy/local-live/runtime.json"))
+    parser.add_argument("--config", type=Path, default=base.with_name("active.json"))
     parser.add_argument("--pending", type=Path)
-    parser.add_argument("--issuer", default="owner")
-    parser.add_argument("--key-id", default="owner-local-1")
+    parser.add_argument("--draft-from", type=Path, help="Import editable unsigned choices into a Knowledge item review")
+    parser.add_argument("--issuer")
+    parser.add_argument("--key-id")
     parser.add_argument("--cli", action="store_true")
+    parser.add_argument("--artifact-click", action="store_true",
+                        help="Decide this stage on its private browser artifact using the configured local key")
+    parser.add_argument("--open", action="store_true", help="Open the private artifact URL on this Mac")
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--sign-with", nargs=argparse.REMAINDER, default=["scripts/sign_local.sh"])
+    parser.add_argument("--sign-with", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     os.umask(0o077)
-    if not args.sign_with or not 0 <= args.port <= 65535:
+    if args.sign_with == [] or not 0 <= args.port <= 65535:
         parser.error("Supply a local signer and a valid port.")
+    if args.open and not args.artifact_click:
+        parser.error("--open requires --artifact-click.")
+    if args.artifact_click and (args.cli or args.action != "items"):
+        parser.error("Use --artifact-click with the browser items action.")
     try:
         runtime = Runtime(args.config)
-        if not args.pending:
-            current = json.loads((runtime.state / "current.json").read_bytes())
-            if current.get("finished"):
-                raise ValueError("The current cycle has finished.")
-            knowledge = runtime.admissions[current["stages"]["knowledge"]]
-            args.pending = runtime.reports.path / digest(runtime.cycle_key(knowledge)) / "pending-review.json"
-        pending = json.loads(args.pending.read_bytes())
-        book = PendingReview(args.config, runtime, pending, args.issuer, args.key_id, args.sign_with)
+        if args.artifact_click:
+            require_artifact_signer(runtime.config)
+        canonical, pending = current_review(runtime, args.pending)
+        stage = runtime.admissions[pending["admission"]].kind
+        if signer := runtime.config.review_signer:
+            if (args.issuer not in (None, signer.issuer) or args.key_id not in (None, signer.key_id)
+                    or (args.sign_with is not None and tuple(args.sign_with) != signer.sign_with)):
+                raise ValueError("This cycle is bound to its configured review signer.")
+            issuer, key_id, command = signer.issuer, signer.key_id, signer.sign_with
+        else:
+            issuer, key_id = args.issuer or "owner", args.key_id or "owner-local-1"
+            command = args.sign_with or ["scripts/sign_local.sh"]
+        book = PendingReview(args.config, runtime, pending, issuer, key_id, command, artifact_click=args.artifact_click)
         asyncio.run(book.load())
-        if args.cli:
+        if args.draft_from and (stage != "knowledge" or args.action != "items"):
+            raise ValueError("Import an unsigned draft with the Knowledge items command.")
+        if stage == "knowledge" and args.action == "items":
+            draft_path = args.draft_from or book.draft_path
+            if args.artifact_click:
+                book.draft_path = draft_path
+                if args.draft_from and not draft_path.is_file():
+                    raise ValueError("The requested unsigned draft is missing.")
+            elif args.draft_from:
+                book.load_draft(draft_path)
+            elif draft_path.is_file():
+                try:
+                    book.load_draft(draft_path)
+                except (OSError, ValueError):
+                    book.draft_fields.clear()
+                    book.draft_notice = "The saved unsigned draft could not be read. All items start pending."
+        if args.action != "items":
+            describe(book, canonical.with_name("report.html"))
+            if args.action == "show":
+                if not args.cli and sys.platform == "darwin":
+                    subprocess.run(["open", str(canonical.with_name("report.html"))], check=False)
+                return
+            if input(f"Type {args.action} to sign this {stage} decision: ") != args.action:
+                raise ValueError("No decision signed.")
+            output = book.subject if args.action == "approve" else None
+            asyncio.run(book.record(args.action, None, output))
+            print(f"Recorded {args.action} for {stage}.")
+        elif stage == "plan" and not args.artifact_click:
+            raise ValueError("Review the whole plan with scripts/review.sh approve or scripts/review.sh reject.")
+        elif args.cli:
             terminal(book)
         else:
             with FormServer(book, args.port, ReviewHandler) as server:
-                print(server.origin + server.prefix, flush=True)
-                while not book.done:
-                    server.handle_request()
+                url = server.origin + server.prefix
+                with artifact_link(book, url) if args.artifact_click else nullcontext():
+                    print(url, flush=True)
+                    if args.open and MACOS_OPEN:
+                        subprocess.run([MACOS_OPEN, url], check=True, timeout=5)
+                    while not book.done:
+                        server.handle_request()
+    except (KeyboardInterrupt, EOFError):
+        print("Review closed.", file=sys.stderr)
     except (OSError, KeyError, ValueError, TemporalError, subprocess.SubprocessError, RuntimeError) as exc:
         parser.exit(1, f"Review unavailable: {exc}\n")
 
