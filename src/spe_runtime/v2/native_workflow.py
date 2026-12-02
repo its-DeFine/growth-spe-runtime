@@ -17,10 +17,11 @@ with workflow.unsafe.imports_passed_through():
     from .opportunity_scouts import SCOUT_ROLES, SHORTLIST_NODE
     from .review_authority import InterruptBinding, binding_digest
     from .routes import FINAL_REVIEW_TARGETS, DayRoute, FailureRoute, FinalReviewOutcome, ReviewerOutcome
-    from .skeleton import DESKS
+    from .skeleton import DESK_TIMEOUT, DESKS
 
 
 ACTIVITY_TIMELINE_PATCH = "spe-activity-timeline-labels"
+MODEL_DEADLINE_PATCH = "spe-qualified-model-activity-deadlines-v1"
 
 @dataclass(frozen=True)
 class RunInput:
@@ -139,6 +140,22 @@ class WorkloadRun:
             timeout = self.request.desk_timeout_seconds
         elif name == "commit_edition":
             timeout = self.request.commit_timeout_seconds
+        total = timeout * 4
+        if self.reports_enabled:
+            turns = 0
+            if desk and timeout == DESK_TIMEOUT.total_seconds():
+                turns = len(DESKS)
+            elif name in SCOUT_ROLES:
+                turns = len(SCOUT_ROLES)
+            elif name in ("challenger", "triage"):
+                turns = len(self.values.get("shortlist") or ())
+            elif name in (SHORTLIST_NODE, "plan_writer", "spe_desk") or name.startswith("reviewer"):
+                turns = 1
+            if turns and workflow.patched(MODEL_DEADLINE_PATCH):
+                # The shared provider lock serializes sibling desks/scouts. Challenger
+                # and triage also call once per retained idea within the same Activity.
+                timeout = turns * (DESK_TIMEOUT.total_seconds() + 30)
+                total = timeout + 150
         request = StepInput(
             self.request.binding, self.request.kind, name,
             encode(self.values if values is None else values), self.request.context,
@@ -151,7 +168,7 @@ class WorkloadRun:
             activity_id=(name.replace("/", ":") if desk
                          else f"{self.request.kind}/{name}/{self.ordinal}"),
             start_to_close_timeout=timedelta(seconds=timeout),
-            schedule_to_close_timeout=timedelta(seconds=timeout * 4),
+            schedule_to_close_timeout=timedelta(seconds=total),
             retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=250), maximum_attempts=3),
         )
 

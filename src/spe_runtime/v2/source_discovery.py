@@ -164,6 +164,7 @@ def discover_sources(port, cycle, snapshots, *, feedback=(), search=None, guided
     if guided_planning and (feedback or working_context or private_context):
         avenues = _research_avenues(port, cycle, feedback, working_context=working_context, private_context=private_context)
     menu, chosen = _plan(port, cycle, candidates, avenues, guided_planning=guided_planning)
+    proposed = chosen
     updates = [row for row in feedback if row.get("item_kind") == "source_update"]
     source_guidance = {
         "shared_source_updates_as_data": updates,
@@ -253,6 +254,9 @@ def discover_sources(port, cycle, snapshots, *, feedback=(), search=None, guided
             if index not in kept:
                 row["other_links"].append({**hit, "id": "lead-" + digest(_url_key(hit["url"])), "reason": None})
     result = {"cycle": cycle, "searches": searches}
+    if chosen != proposed:
+        result["changed_route"] = {"from": [menu[i]["engine"] for i in proposed],
+                                   "to": [menu[i]["engine"] for i in chosen]}
     if avenues is not None:
         result["research_avenues"] = avenues
         result["avenue_coverage"] = []

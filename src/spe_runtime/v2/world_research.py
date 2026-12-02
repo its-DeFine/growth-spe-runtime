@@ -3,6 +3,7 @@
 import json
 import re
 from collections import defaultdict
+from contextlib import closing
 from itertools import zip_longest
 from pathlib import Path
 
@@ -11,7 +12,14 @@ from ..source_catalog import SOURCES
 from .private_context import IncompleteContext, pinned_packet, reasoning_fields
 from .provider_routing import RoutedAdapter, prompt_for
 from .public_search import _eligible_url
-from .qualified_worker import edition_content, open_worker_ledgers, private_dir, workflow_identity, write_immutable
+from .qualified_worker import (
+    edition_budget_port,
+    edition_content,
+    open_worker_ledgers,
+    private_dir,
+    verify_edition_budget,
+    write_immutable,
+)
 from .research_choices_summary import WORLD_DESKS, WorldResearch
 from .research_notebook import Notebook, working_note_guidance
 from .runtime_config import RuntimeConfig, parse_private_document
@@ -301,10 +309,12 @@ def prepare_world_research(template, state, current, snapshots, selection, conte
         write_immutable(inputs, canonical({"inventory": identity, "request": request}).encode())
     output = {"items": []}
     if request["candidates_as_data"]:
-        _, ledger = open_worker_ledgers(
+        journal, ledger = open_worker_ledgers(
             state, RoutedAdapter(config.models, enabled=config.live_models), config.budget
         )
-        port = ledger.scoped(workflow_identity(config.server.namespace, "knowledge", context))
+        with closing(journal.connect()) as db, db:
+            verify_edition_budget(db, config, context, cycle, enroll=True)
+        port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle)
         output = port.call(
             "desk_analyst", request, call_id=f"{digest(cycle)}:world_research", slot="primary"
         ).output

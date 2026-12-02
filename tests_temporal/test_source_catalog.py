@@ -31,7 +31,7 @@ from spe_runtime.v2.source_selection import select_sources
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_path, monkeypatch):
+def catalog_http(monkeypatch, article_response=None):
     # Synthetic responses exercise the supported formats without live requests.
     window = json.loads((ROOT / "tests_temporal/fixtures/public-source-windows.json").read_bytes())
     source_at = {url: name for name, url in ENDPOINTS.items()}
@@ -45,6 +45,8 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
             if unavailable[source] == "timeout":
                 raise httpx.ReadTimeout("fixture timeout", request=request)
             return httpx.Response(unavailable[source], text="Private refusal body")
+        if article_response and (response := article_response(source)) is not None:
+            return response
         spec = SOURCES[source]
         parser = spec.get("parser", spec["kind"])
         if parser == "arxiv_datacite":
@@ -86,6 +88,11 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
 
     client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs))
+    return calls, unavailable
+
+
+def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_path, monkeypatch):
+    calls, unavailable = catalog_http(monkeypatch)
     settings = json.loads((ROOT / "deploy/local-live/runtime.json").read_bytes())
     config = tmp_path / "runtime.json"
     assert settings["source_catalog"] == GPU_MARKET_CATALOG

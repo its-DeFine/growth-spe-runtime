@@ -22,6 +22,16 @@ from spe_runtime.v2 import live_cycle
 from spe_runtime.v2.contracts import Pin
 
 
+async def timeline(client, tick):
+    messages = []
+    for event in (await tick.fetch_history()).events:
+        signal = event.workflow_execution_signaled_event_attributes
+        if signal.signal_name == "spe.edition-update.v2":
+            message, = await client.data_converter.decode(signal.input.payloads)
+            messages.append(message)
+    return messages
+
+
 def reserve_next(driver, previous_window):
     next_slot = previous_window + timedelta(days=3)
 
@@ -59,7 +69,7 @@ def test_retained_cycle_and_duplicate_edition_window(tmp_path):
         assert live_cycle.read(path)["cycle"] == next_cycle
 
 
-def fixture_model(tmp):
+def fixture_model(tmp, *, stall_scout=False):
     # All model subprocesses in this isolated guest use this local synthetic executable.
     folder = tmp / "bin"
     folder.mkdir()
@@ -76,6 +86,9 @@ elif "desk" in req:
 elif "artifact_digest" in req:
     body = {{"outcome":"pass","findings":[]}}
 elif "bundle" in req:
+    if {stall_scout!r}:
+        import time
+        time.sleep(30)
     body = {{"ideas":[]}}
 elif "ideas" in req:
     body = {{"idea_ids":[]}}
@@ -90,27 +103,105 @@ print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":30,"output_t
     return folder
 
 
+def prepare_research_fixture(template, state, current, monkeypatch):
+    """Freeze the ordinary source review and ballot with local publisher and model responses."""
+    import httpx
+    from test_source_catalog import catalog_http
+
+    from spe_runtime.v2 import public_search
+    from spe_runtime.v2.provider_routing import RoutedAdapter
+    from spe_runtime.v2.research_notebook import Notebook
+    from spe_runtime.v2.truth_loop import scope_of
+
+    def article(source):
+        body = f"Fictional {source} published its measurements."
+        if source in ("arxiv-serving", "arxiv-video-serving"):
+            suffix = "11111" if source == "arxiv-serving" else "22222"
+            row = {"id": f"10.48550/arxiv.2611.{suffix}", "attributes": {
+                "url": f"https://arxiv.org/abs/2611.{suffix}", "titles": [{"title": source}],
+                "dates": [{"date": "2026-11-28T12:00:00Z", "dateType": "Submitted"}],
+                "descriptions": [{"description": body, "descriptionType": "Abstract"}]}}
+            return httpx.Response(200, json={"data": [row]})
+        if source in ("coreweave", "together", "amd-news"):
+            return httpx.Response(200, text=f"<rss><channel><item><title>{source}</title>"
+               f"<link>https://example.org/{source}</link><pubDate>Sat, 28 Nov 2026 12:00:00 GMT</pubDate>"
+               f"<description>{body}</description></item></channel></rss>")
+
+    def model(route, prompt):
+        req = json.loads(prompt.partition("\n")[2])
+        task = req["task"]
+        if task == "select_public_sources":
+            reply = {"rows": [[r["index"], "context", "livepeer", "Fixture background."] for r in req["candidates_as_data"]]}
+        elif task == "choose_public_research_avenues":
+            reply = {"prioritize": [], "deprioritize": []}
+        elif task == "plan_public_discovery":
+            reply = {"menu": [{"engine": e, "query": q, "gap": "Evidence", "why": "Check counts."}
+                              for e, q in (("github","builds"), ("hn","red video"), ("hn","green video"), ("hn","blue video"))],
+                     "selected": [0]}
+        elif task == "choose_discovery_searches":
+            reply = {"selected": [1, 2, 3]}
+        elif task == "assess_discovery_leads":
+            reply = {"keep": [[i, "Read the source."] for i in (0, 1, 3, 5)]}
+        else:
+            assert task == "select_world_research"
+            reply = {"items": [{"index": r["index"], "event": r["source"], "claim": r["excerpt"].splitlines()[-1],
+                               "quote": r["excerpt"].splitlines()[-1], "limitation": "Single report.",
+                               "relevance": "Review the measurements.", "repeat_of": None}
+                              for r in req["candidates_as_data"]
+                              if r["source"] in ("arxiv-serving","arxiv-video-serving","coreweave","together","amd-news")]}
+        return json.dumps(reply), (30, 12)
+
+    def lookup(engine, query):
+        assert engine == "hn"
+        return [{"url": f"https://example.org/{query.split()[0]}-{i}", "title": "Fixture lead", "snippet": ""}
+                for i in range(3 if query == "red video" else 2)]
+
+    started = datetime.fromisoformat(current["started"])
+    context = live_cycle.knowledge_context(current["cycle"], started)
+    with monkeypatch.context() as mp:
+        _, unavailable = catalog_http(mp, article)
+        unavailable["hpcwire-gpu"] = 403
+        mp.setattr(RoutedAdapter, "run_subscription", staticmethod(model))
+        mp.setattr(public_search, "search_public", lookup)
+        snapshots = live_cycle.collect(state, current["cycle"], started, current["source_catalog"])
+        Notebook(state, scope_of("default", context)).save_source_update(0, text="Fixture guidance.", share=True)
+        selected = live_cycle.prepare_source_review(template, state, current, snapshots)
+        live_cycle.prepare_source_review(template, state, current, snapshots, discovery=True)
+        ballot = live_cycle.prepare_world_research(template, state, current, snapshots, selected, context)
+        assert len(ballot.items) == 5
+
+
 @pytest.mark.skipif(not shutil.which("temporal"), reason="requires the installed Temporal CLI")
-@pytest.mark.parametrize("decision", ["approve", "reject"])
-def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(tmp_path, authority, decision):  # noqa: F811
+@pytest.mark.parametrize("decision", ["approve", "reject", "scout_timeout"])
+def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(tmp_path, authority, decision, monkeypatch):  # noqa: F811
     cli = shutil.which("temporal")
     template = configure_first_cycle(tmp_path, authority)
     state = live_cycle.private_dir(template.parent / "state")
     config = live_cycle.read(template)
-    config.update(source_catalog="livepeer-7", private_context_file="context.json")
+    config.update(source_catalog="gpu-market-v1" if decision == "approve" else "livepeer-7", private_context_file="context.json")
     packet = template.parent / "context.json"
     packet.write_text(json.dumps({"context_id":"synthetic", "context_version":"1", "classification":"private",
                                   "sources":[{"id":"fixture"}], "premises":["Use the fixture inputs."]}))
     packet.chmod(0o600)
-    folder = fixture_model(tmp_path)
+    folder = fixture_model(tmp_path, stall_scout=decision == "scout_timeout")
     service_env = {**os.environ, "PATH": str(folder) + ":/usr/bin:/bin"}
+    if decision == "scout_timeout":
+        # Shorten the real subprocess deadline in this disposable worker. The sleeping CLI must actually time out.
+        (folder / "sitecustomize.py").write_text(
+            "from spe_runtime.v2 import provider_routing as routing\n"
+            "routing.subscription_timeout = lambda route: 4\n")
+        service_env["PYTHONPATH"] = os.pathsep.join((str(folder), os.environ.get("PYTHONPATH", "")))
     first_cycle_inputs(template, (authority[0] + timedelta(days=2)).isoformat())
-    current = live_cycle.load_cycle(state, private_v1=True)
+    live_cycle.save(template, config)
+    current = live_cycle.load_cycle(state, private_v1=True, source_catalog=config["source_catalog"])
     live_cycle.bind_cycle_context(template, config, state, current)
     manifest = live_cycle.knowledge(state, current["cycle"],
                                     [snapshot(k, authority[0]) for k in ENDPOINTS], ("test-issuer",),
                                     private_context=Pin.model_validate(current["private_context"]))
-    live_cycle.admit(template.parent, config, current, manifest)
+    if decision == "approve":
+        prepare_research_fixture(template, state, current, monkeypatch)
+    else:
+        live_cycle.admit(template.parent, config, current, manifest)
     live_cycle.save(state / "approved-edition.json", manifest.prior_edition.model_dump())
 
     async def run():
@@ -162,6 +253,16 @@ def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(t
                 held = live_cycle.read(path)
                 await until(overlapped)
                 action, = (await rehearsal.describe()).info.running_actions
+                from temporalio.api.sdk.v1 import WorkflowMetadata
+                tick = env.client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
+                ready_message = "Knowledge is ready for your review. The edition is waiting for your decision."
+
+                async def current_review():
+                    metadata = await tick.query("__temporal_workflow_metadata", result_type=WorkflowMetadata)
+                    return metadata.current_details == ready_message
+
+                await until(current_review)
+                assert (await timeline(env.client, tick)).count(ready_message) == 1
                 calls_before = (tmp_path / "calls").read_text()
                 service.terminate()
                 await asyncio.wait_for(service.wait(), 15)
@@ -175,14 +276,31 @@ def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(t
                 await rehearsal.pause(note="Fixture complete")
                 assert (await rehearsal.describe()).schedule.state.paused
                 # The disposable signer represents an explicit fixture reviewer at the recovered gate.
+                choice = "approve" if decision == "scout_timeout" else decision
                 review = await asyncio.create_subprocess_exec(
-                    sys.executable, "-m", "spe_runtime.v2.review_form", "--action", decision,
+                    sys.executable, "-m", "spe_runtime.v2.review_form", "--action", choice,
                     "--config", str(template.with_name("active.json")), "--pending", str(path), "--cli",
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )
-                output, _ = await asyncio.wait_for(review.communicate((decision + "\n").encode()), 25)
+                output, _ = await asyncio.wait_for(review.communicate((choice + "\n").encode()), 25)
                 assert review.returncode == 0, output.decode()
                 tick = env.client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
+                if decision == "scout_timeout":
+                    from temporalio.client import WorkflowFailureError
+                    with pytest.raises(WorkflowFailureError) as stopped:
+                        await asyncio.wait_for(tick.result(), 30)
+                    failed, = stopped.value.cause.cause.details
+                    assert failed["reason"] == "provider_cli_timeout" and failed["no_shortlist"]
+                    role = failed["agent_role"]
+                    assert role in live_cycle.SCOUT_ROLES
+                    assert failed["calls"] == {"received": 0, "in_flight": 0, "uncertain": 3}
+                    messages = await timeline(env.client, tick)
+                    assert messages.count("Three Opportunity scouts are running at the same time.") == 1
+                    assert messages[-1] == (f"The {role.replace('_', ' ')} timed out. No Opportunity replies were confirmed. "
+                        "3 calls have unknown outcomes. There is no shortlist to review. Plan did not start.")
+                    assert all("editor kept no opportunities" not in message for message in messages)
+                    assert "plan" not in live_cycle.read(state / "current.json")["stages"]
+                    return
                 outcome = await asyncio.wait_for(tick.result(), 30)
                 assert outcome["status"] == "completed" and outcome["cycle"] == current["cycle"]
                 closed = live_cycle.read(state / "current.json")
@@ -193,6 +311,19 @@ def test_native_tick_preserves_real_pending_review_across_guest_worker_restart(t
                     assert parent == manifest.prior_edition.model_dump()
                 else:
                     assert closed["finished"] == "no new opportunities"
+                messages = await timeline(env.client, tick)
+                assert messages.count("Knowledge is ready for your review. The edition is waiting for your decision.") == 1
+                if decision == "reject":
+                    assert messages[-1] == "You declined Knowledge. The edition ended at your decision."
+                else:
+                    assert ("3 public searches returned 7 results. The researcher shortlisted 4. "
+                            "Of 3 pages checked, 0 could be read and 3 were unavailable. "
+                            "The reader did not support 3 links. After reviewing saved guidance, the researcher changed the search route from GitHub to Hacker News.") in messages
+                    assert ("World research selected 5 articles for review, including 2 research papers, "
+                            "2 competitor news articles and 1 GPU market article.") in messages
+                    assert any("1 unavailable source because access was denied (HTTP 403)" in message for message in messages)
+                    assert "You approved Knowledge. Opportunity can now use the approved edition." in messages
+                    assert messages[-1] == "The editor kept no opportunities. There was nothing to send to planning."
                 driver = clock.EditionDriver(template)
                 assert driver.reserve(datetime.now(UTC), anchor) == current["cycle"]
                 next_cycle = reserve_next(driver, anchor)
@@ -301,14 +432,9 @@ print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':30,'output_t
                 assert details[0]["calls"] == {"received": 3, "in_flight": 1, "uncertain": 0}
                 history = await tick.fetch_history()
                 assert private not in history.to_json() and "video workflows" not in history.to_json()
-                milestones = []
-                for event in history.events:
-                    if event.HasField("workflow_execution_signaled_event_attributes"):
-                        signal = event.workflow_execution_signaled_event_attributes
-                        if signal.signal_name == "spe.edition-milestone.v1":
-                            milestones.append(await env.client.data_converter.decode(signal.input.payloads))
-                assert ["knowledge", "source_selection"] in milestones
-                assert ["knowledge", "source_discovery"] in milestones
+                milestones = await timeline(env.client, tick)
+                assert "Knowledge selected 0 records for analysis, kept 7 for background and skipped 0." in milestones
+                assert "The model stopped while choosing public searches. Its completion was unconfirmed. 3 replies were saved. 1 call has an unknown outcome." in milestones
                 visible = json.dumps([details, failed, milestones, str(cause)])
                 assert all(value not in visible for value in (private, "video workflows", str(tmp_path)))
 
@@ -360,3 +486,83 @@ def test_progress_preserves_original_hold_and_separate_replacement_status(lost_d
         after, replacement = status()
         assert (after["received"], after["uncertain"], replacement["status"]) == (6, 1, "completed")
         assert replacement["measured_tokens"] == sum(adapter.counts)
+
+
+def test_monitor_counts_interleaved_desk_processes_and_lost_reply(tmp_path, monkeypatch):
+    import socket
+
+    from temporalio.client import Client
+    from temporalio.testing import ActivityEnvironment
+    from test_providers import config
+
+    from spe_runtime.v2 import edition_progress
+    from spe_runtime.v2.provider_ledger import Budget, ProviderLedger
+    from spe_runtime.v2.provider_routing import ProviderCompletionError, RoutedAdapter
+
+    settings = tmp_path / "runtime.json"
+    settings.write_text(json.dumps({"state_dir": "."}))
+    driver = clock.EditionDriver(settings)
+    ledger = ProviderLedger(tmp_path / "provider-ledger.db", RoutedAdapter(config(), enabled=True),
+                            Budget(stage_tokens=10000, monthly_tokens=10000))
+    desks = ("spe", "livepeer", "world_technology", "market_competitor")
+    executable = tmp_path / "codex"
+    executable.write_text(f"""#!{sys.executable}
+import json,sys,time
+from pathlib import Path
+folder=Path({str(tmp_path)!r})
+desk=json.loads(sys.stdin.read().partition("\\n")[2])["desk"]
+(folder/(desk+".running")).touch()
+while not (folder/(desk+".release")).exists(): time.sleep(.02)
+if desk=="spe": sys.exit(9)
+print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text":"{{}}"}}}}))
+print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":8,"output_tokens":3}}}}))
+""")
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    async def run():
+        recv, send = socket.socketpair(type=socket.SOCK_DGRAM)
+        with recv, send:
+            recv.setblocking(False)
+            monkeypatch.setattr(edition_progress, "writer", send.fileno())
+            # This is the same attempt-scoped transport used by the ordinary scheduler.
+            edition_progress.emit(stage="knowledge", operation="stage_workflow", scope="fixture-knowledge")
+            calls = {desk: asyncio.create_task(asyncio.to_thread(
+                ledger.scoped("fixture-knowledge").call, "desk_analyst", {"desk": desk}, call_id=desk)) for desk in desks}
+            child = await asyncio.create_subprocess_exec(sys.executable, "-c", "input()",
+                                                         stdin=asyncio.subprocess.PIPE)
+            monitor = None
+            try:
+                async with asyncio.timeout(8):
+                    while not all((tmp_path / (desk + ".running")).exists() for desk in desks):
+                        await asyncio.sleep(.03)
+                (tmp_path / "spe.release").touch()
+                with pytest.raises(ProviderCompletionError):
+                    await calls["spe"]
+                sdk = ActivityEnvironment(client=await Client.connect("127.0.0.1:1", lazy=True))
+                observed = asyncio.Queue()
+                sdk.on_heartbeat = observed.put_nowait
+                monitor = asyncio.create_task(sdk.run(driver.monitor, child, recv, "fixture", "slot"))
+                for i, desk in enumerate(desks[1:]):
+                    async with asyncio.timeout(6):
+                        while True:
+                            beat = await observed.get()
+                            if beat["calls"]["received"] == i:
+                                break
+                    assert beat["calls"] == {"received": i, "in_flight": 3 - i, "uncertain": 1}
+                    assert {row["desk"] for row in beat["active_agents"]} == set(desks[i + 1:])
+                    # A new monitor starts with no dispatch datagrams. Its read-only lease check still sees these calls.
+                    recovered = edition_progress.counts(tmp_path, "fixture-knowledge", {}, include_agents=True)
+                    assert recovered == {**beat["calls"], "active_agents": beat["active_agents"]}
+                    assert all(row["agent_role"] == "desk_analyst" for row in beat["active_agents"])
+                    (tmp_path / (desk + ".release")).touch()
+                    await calls[desk]
+            finally:
+                for desk in desks:
+                    (tmp_path / (desk + ".release")).touch()
+                await asyncio.gather(*calls.values(), return_exceptions=True)
+                await child.communicate(b"done\n")
+                if monitor:
+                    await monitor
+
+    asyncio.run(run())

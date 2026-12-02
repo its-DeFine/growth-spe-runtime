@@ -21,9 +21,11 @@ src/spe_runtime/v2/__init__.py
 src/spe_runtime/v2/backfill.py
 src/spe_runtime/v2/built.py
 src/spe_runtime/v2/cadence_runner.py
+src/spe_runtime/v2/capability_recovery.py
 src/spe_runtime/v2/claim_preview.py
 src/spe_runtime/v2/contracts.py
 src/spe_runtime/v2/design_workflow.py
+src/spe_runtime/v2/edition_budget.py
 src/spe_runtime/v2/edition_clock.py
 src/spe_runtime/v2/edition_progress.py
 src/spe_runtime/v2/eval_experiments.py
@@ -67,6 +69,7 @@ src/spe_runtime/v2/plan_loop.py
 src/spe_runtime/v2/plan_outbox.py
 src/spe_runtime/v2/plan_writer.py
 src/spe_runtime/v2/private_context.py
+src/spe_runtime/v2/provider_concurrency.py
 src/spe_runtime/v2/provider_ledger.py
 src/spe_runtime/v2/provider_routing.py
 src/spe_runtime/v2/public_search.py

@@ -180,6 +180,17 @@ Use the same decision in both commands. The worker verifies and records it befor
 - The report stays at `deploy/local-live/state/reports/<cycle-hash>/report.html`. Beside it, `stages.json` holds the stage decisions. All three stages update the same report.
 - To interrupt, press Ctrl-C. The local worker exits. Run the same command to resume a pending cycle. The existing Temporal run, inputs and usage ledger stay in place. After inspecting a closed unsuccessful cycle, use `--new` to request a fresh one. An unresolved provider reservation still blocks calls.
 - The example configuration uses the shared model selected above. The admission limits in `deploy/local-live/runtime.json` are 600,000 tokens per stage and 6,000,000 per UTC month for this state directory. Codex reports actual usage after each call. It can exceed a single-call allowance. The ledger retains such a reply and stops further calls. Subscription billing was not measured.
+- To share one token limit across intake, Knowledge, Opportunity and Plan, set `budget.edition_tokens`. Existing stage and UTC-month limits still apply. For example, a fictional edition with a 9,000-token pool and a 20,000-token monthly limit can set both `edition_tokens` and `stage_tokens` to 9000, and `monthly_tokens` to 20000. Only unpriced token routes can make new calls under this policy.
+
+For an already qualified edition, stop its runner and worker using the deployment procedure. Retain the original active configuration and prepare a sibling copy with only the token budgets changed. Use the active configuration that lists every admitted stage. Record the budget decision before installing the new configuration and restarting the same edition.
+
+```sh
+python -m spe_runtime.v2.edition_budget transition --previous-config OLD_ACTIVE --config NEW_ACTIVE --cycle CYCLE
+python -m spe_runtime.v2.edition_budget status --config NEW_ACTIVE --cycle CYCLE
+```
+
+The status shows measured tokens, the full bounds held for unresolved calls and the remaining allowance for the edition and month. An unquantified call leaves the applicable remainder unknown. A budget transition preserves original admission pins, call records and retry decisions.
+
 - Trace export turns on only if the local HTTP trace receiver accepts an empty OTLP message at `127.0.0.1:4318/v1/traces`. The report and workflow history work with tracing off. Keep the dev server, state, inbox and reports local. The plan’s outgoing delivery is disabled.
 
 ## Use the truth commands

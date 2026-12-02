@@ -43,6 +43,14 @@ Use `server.address = "127.0.0.1:7233"`, `server.auth = "local-dev"`, `server.na
 
 Only the owner or existing credential custodian may enroll the guest's dedicated provider identity. If the native provider transport is Codex, its non-secret status check is `docker compose exec -T cadence codex login status`. Service startup and registration do not need a model call. Leave a new schedule paused until authorization, trust, budget and any unresolved predecessor calls have been reconciled.
 
+## Follow an edition in Temporal
+
+Open **Workflows**, select the edition clock execution, and open **Event History**. Each `spe.edition-update.v2` signal carries a plain-English update in **Input**. Expand the row to read the full sentence. While the activity runs, **Heartbeat Details** shows its current work. The corresponding `spe.workload` execution shows the individual stage activities. A completed Knowledge stage can belong to an edition that is still running Opportunity.
+
+Set `budget.edition_tokens` in the private runtime configuration to share a token limit across intake, Knowledge, Opportunity and Plan. Set `stage_tokens` to the same value when any one stage may use the remaining pool. The monthly limit also applies. A held estimate covers an unmeasured call until its usage is reconciled.
+
+The Knowledge desks and Opportunity scouts can work independently. Synthesis waits for their results. Each owner review waits for a signed decision before the next stage can use the selected output. If a scout times out before returning a result, the history records the interruption and how many replies arrived.
+
 ## Install managed startup
 
 Run the installation as guest administrator. Set `release` to the exact image's Git commit. Run these commands from the release's containers directory.

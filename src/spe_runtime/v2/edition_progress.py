@@ -10,6 +10,7 @@ from .model_port import ROLE_TABLE, AdapterNotConfigured, CostGateClosed
 # Set only in the child started by the scheduled activity. Provider executables do not inherit this fd.
 writer = None
 AGENTS = {role.role for role in ROLE_TABLE.roles}
+DESKS = {"spe", "livepeer", "world_technology", "market_competitor"}
 RESEARCH_TASKS = {
     "select_public_sources", "choose_public_research_avenues", "plan_public_discovery",
     "choose_discovery_searches", "assess_discovery_leads", "select_world_research", "check_research_hypothesis",
@@ -33,12 +34,120 @@ def emit(**event):
             pass  # Progress reporting must not change an edition's outcome.
 
 
-def provider(scope, rowid, role, request, *, active):
+def milestone(key, summary):
+    emit(milestone=key, summary=summary)
+
+
+def number(n, noun, plural=None):
+    return f"{n} {noun if n == 1 else plural or noun + 's'}"
+
+
+def selection_summary(result):
+    rows = result["rows"]
+    used, background, skipped = (sum(row["decision"] == decision for row in rows)
+                                for decision in ("use", "context", "skip"))
+    text = f"Knowledge selected {number(used, 'record')} for analysis, kept {background} for background and skipped {skipped}."
+    missing = result.get("unavailable_sources", ())
+    if missing:
+        denied = all(row.get("http_status") == 403 for row in missing)
+        text += f" The feed check recorded {number(len(missing), 'unavailable source')}"
+        text += " because access was denied (HTTP 403)." if denied else "."
+    return text
+
+
+def discovery_summary(result):
+    rows = result["searches"]
+    completed = [row for row in rows if row["status"] == "completed"]
+    messages = []
+    route = ""
+    if change := result.get("changed_route"):
+        names = {"github": "GitHub", "hn": "Hacker News", "crossref": "Crossref", "ted": "European public tenders"}
+        before, after = (" and ".join(dict.fromkeys(names[e] for e in change[k])) for k in ("from", "to"))
+        if before and after and before != after:
+            route = f"After reviewing saved guidance, the researcher changed the search route from {before} to {after}."
+        else:
+            route = "After reviewing saved guidance, the researcher changed the search plan."
+    if completed:
+        hits = sum(row["returned"] for row in completed)
+        kept = sum(len(row["links"]) for row in completed)
+        messages.append(f"{number(len(completed), 'public search', 'public searches')} returned {number(hits, 'result')}. "
+                        f"The researcher shortlisted {kept}.")
+    elif not rows:
+        messages.append("The researcher ran no public searches.")
+    failed = sum(row["status"] == "failed" for row in rows)
+    uncertain = sum(row["status"] == "uncertain" for row in rows)
+    if failed:
+        messages.append(f"{number(failed, 'search', 'searches')} failed to return a usable response.")
+    if uncertain:
+        messages.append(f"The outcome of {number(uncertain, 'search', 'searches')} was unconfirmed.")
+    if evidence := result.get("evidence"):
+        read = sum(row["status"] == "read" for row in evidence)
+        missing = sum(row["status"] == "unavailable" for row in evidence)
+        messages.append(f"Of {number(len(evidence), 'page')} checked, {read} could be read and {missing} "
+                        f"{'was' if missing == 1 else 'were'} unavailable.")
+        unsupported = sum(row.get("reason") == "No supported public source reader for this link." for row in evidence)
+        if unsupported:
+            messages.append(f"The reader did not support {number(unsupported, 'link')}.")
+    if route:
+        messages.append(route)
+    return " ".join(messages)
+
+
+def world_summary(ballot):
+    if not ballot.items:
+        return "World research returned no new articles for review."
+    counts = [sum(item.category == category for item in ballot.items)
+              for category in ("Research papers", "Competitor news", "GPU market")]
+    return (f"World research selected {number(len(ballot.items), 'article')} for review, including "
+            f"{number(counts[0], 'research paper')}, {number(counts[1], 'competitor news article')} "
+            f"and {number(counts[2], 'GPU market article')}.")
+
+
+def stop_summary(status):
+    operation = {
+        "select_public_sources": "selecting public sources", "choose_discovery_searches": "choosing public searches",
+        "choose_public_research_avenues": "choosing research topics", "plan_public_discovery": "planning public searches",
+        "assess_discovery_leads": "assessing search results", "select_world_research": "choosing world research articles",
+        "check_research_hypothesis": "checking a research question",
+    }.get(status["operation"])
+    message = f"The model stopped while {operation}." if operation else f"The {(status['stage'] or 'edition').title()} work stopped."
+    role = status.get("agent_role")
+    timed_out = status["reason"] == "provider_cli_timeout" and role in AGENTS
+    if timed_out:
+        message = f"The {role.replace('_', ' ')} timed out."
+    reason = {
+        "provider_completion_unconfirmed": "Its completion was unconfirmed.",
+        "provider_cli_timeout": "The model command exceeded its time limit.",
+        "provider_cli_nonzero_exit": "The model command exited with an error.",
+        "provider_cli_unavailable": "The model command could not start.",
+        "provider_reply_invalid": "The model reply could not be used.",
+        "invalid_stage_input_or_output": "A stage input or result could not be used.",
+    }.get(status["reason"])
+    if not reason and status["reason"] in COST_CODES | {"provider_cost_gate_closed"}:
+        reason = "The provider budget check stopped further calls."
+    if reason and not timed_out:
+        message += " " + reason
+    if (calls := status.get("calls")) is not None:
+        received, unknown = calls["received"], calls["uncertain"]
+        if status["stage"] == "opportunity" and not received:
+            message += " No Opportunity replies were confirmed."
+        else:
+            message += f" {number(received, 'reply', 'replies')} {'was' if received == 1 else 'were'} saved."
+        if unknown:
+            message += f" {number(unknown, 'call')} {'has an unknown outcome' if unknown == 1 else 'have unknown outcomes'}."
+    if status.get("no_shortlist"):
+        message += " There is no shortlist to review. Plan did not start."
+    return message
+
+
+def provider(scope, rowid, role, request, *, active, reason=None):
     if writer is not None:
         task = request.get("task")
         desk = request.get("desk")
         emit(scope=scope, active_row=rowid if active else None, agent_role=role if role in AGENTS else None,
-             desk=desk if role == "desk_analyst" and desk in ("spe", "livepeer", "world_technology", "market_competitor") else None,
+             desk=desk if role == "desk_analyst" and isinstance(desk, str) and desk in DESKS else None,
+             **({} if active else {"finished_row": rowid}),
+             **({"reason": reason} if reason else {}),
              **({"operation": task} if isinstance(task, str) and task in RESEARCH_TASKS else {}))
 
 
@@ -57,27 +166,56 @@ def failure(exc):
     return "stage_error_needs_inspection"
 
 
-def counts(state, scope, active_row):
+def counts(state, scope, active_row, *, include_agents=False):
     if not scope:
         return None
-    # Count only durable call reservations for this actual stage. Never read a prompt or reply.
-    uri = (state / "provider-ledger.db").resolve().as_uri() + "?mode=ro"
+    # Older callers provide one observed row ID. The cadence monitor supplies per-row role/desk details.
+    observed = {active_row: {}} if isinstance(active_row, int) else (active_row or {})
+    path = (state / "provider-ledger.db").resolve()
     try:
-        with closing(sqlite3.connect(uri, uri=True, timeout=.1)) as db:
-            db.execute("BEGIN")  # Counts and approval details describe the same ledger snapshot.
-            received, unresolved, active = db.execute(
-                "SELECT count(reply), count(*)-count(reply), count(CASE WHEN reply IS NULL AND rowid=? THEN 1 END) "
-                "FROM provider_calls WHERE scope=?", (active_row, scope),
-            ).fetchone()
-            summary = {"received": received, "in_flight": active, "uncertain": unresolved - active}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+            db.execute("BEGIN")
+            received, = db.execute("SELECT count(reply) FROM provider_calls WHERE scope=?", (scope,)).fetchone()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_reservations'").fetchone():
+                from .provider_concurrency import live_provider_lease
+
+                pending = db.execute("""SELECT c.rowid, r.lease, r.lane FROM provider_calls c
+                    LEFT JOIN provider_reservations r ON r.scope=c.scope AND r.id=c.id
+                    WHERE c.scope=? AND c.reply IS NULL ORDER BY c.rowid""", (scope,)).fetchall()
+            else:
+                pending = db.execute("""SELECT rowid, NULL, NULL FROM provider_calls
+                    WHERE scope=? AND reply IS NULL ORDER BY rowid""", (scope,)).fetchall()
+            active = {}
+            for rowid, lease, lane in pending:
+                if lease:
+                    # A restarted reporter can verify a parallel dispatch without trusting a stale database row.
+                    try:
+                        with live_provider_lease(path, lease) as holder:
+                            if holder is None:
+                                continue
+                    except (OSError, ValueError):
+                        continue  # An unreadable or invalid lease is insufficient proof of a live sender.
+                    kind, _, name = lane.partition(":")
+                    if kind == "desk" and name in DESKS:
+                        active[rowid] = {"agent_role": "desk_analyst", "desk": name}
+                    elif kind == "scout" and name in AGENTS:
+                        active[rowid] = {"agent_role": name, "desk": None}
+                    else:
+                        active[rowid] = observed.get(rowid, {})
+                elif rowid in observed:
+                    # Serial calls have no per-row lease. Count only sends witnessed by this activity attempt.
+                    active[rowid] = observed[rowid]
+            summary = {"received": received, "in_flight": len(active), "uncertain": len(pending) - len(active)}
+            if include_agents:
+                summary["active_agents"] = [details for details in active.values() if details.get("agent_role")]
             # Ledgers created before one-time research replacements have no approval table.
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_replacements'").fetchone():
                 return summary
             approvals = db.execute("""
-                SELECT a.reserved_tokens,
+                SELECT a.reserved_tokens, p.rowid,
                        CASE WHEN p.id IS NULL THEN 'authorized' WHEN p.refusal IS NOT NULL THEN 'refused'
                             WHEN p.reply IS NOT NULL AND p.usage IS NOT NULL THEN 'completed'
-                            WHEN p.rowid=? THEN 'in_flight' ELSE 'uncertain' END,
+                            ELSE 'uncertain' END,
                        CASE WHEN json_extract(p.usage, '$.tokens.state')='measured' THEN
                            json_extract(p.usage, '$.tokens.input_tokens') + json_extract(p.usage, '$.tokens.output_tokens') END
                   FROM research_replacements a JOIN provider_calls original
@@ -85,11 +223,12 @@ def counts(state, scope, active_row):
                    AND original.month=a.month AND original.fingerprint=a.fingerprint
              LEFT JOIN provider_calls p ON p.scope=a.scope AND p.id=a.replacement_id
                  WHERE a.scope=? AND original.reply IS NULL AND original.usage IS NULL
-              ORDER BY a.rowid""", (active_row, scope)).fetchall()
+              ORDER BY a.rowid""", (scope,)).fetchall()
             if approvals:
                 summary["research_replacements"] = [
-                    {"original_tokens_held": held, "original_measured_tokens": None, "status": status,
-                     "measured_tokens": measured} for held, status, measured in approvals
+                    {"original_tokens_held": held, "original_measured_tokens": None,
+                     "status": "in_flight" if status == "uncertain" and rowid in active else status,
+                     "measured_tokens": measured} for held, rowid, status, measured in approvals
                 ]
             return summary
     except sqlite3.Error:

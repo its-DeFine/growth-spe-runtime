@@ -201,6 +201,76 @@ def workflow_identity(namespace, kind, context):
     return "spe/" + digest([namespace, kind, context.task_id, context.revision_id, context.operation_id])
 
 
+EDITION_STAGES = ("knowledge", "opportunity", "plan")
+
+
+def edition_workflows(namespace, context, cycle):
+    return {stage: workflow_identity(namespace, stage, context.model_copy(
+        update={"operation_id": f"{cycle}-{stage}"}
+    )) for stage in EDITION_STAGES}
+
+
+def edition_budget_port(ledger, namespace, kind, context, cycle):
+    scope = workflow_identity(namespace, kind, context)
+    if ledger.budget.edition_tokens is not None:
+        if not cycle or context.operation_id != f"{cycle}-{kind}" or kind not in EDITION_STAGES:
+            raise ValueError("The shared token budget requires a live edition and its matching stage operation.")
+        ledger = ledger.for_edition(tuple(edition_workflows(namespace, context, cycle).values()))
+    return ledger.scoped(scope)
+
+
+def model_configuration(config):
+    return digest({
+        "model_routing": wire(config.models), "budget": wire(config.budget),
+        "live_models": config.live_models,
+        **({"truth_inbox": config.truth.inbox} if config.truth else {}),
+    })
+
+
+def edition_policy(config):
+    return digest([model_configuration(config), wire(config.server), wire(config.trust),
+                   wire(config.truth) if config.truth else None,
+                   wire(config.review_signer) if config.review_signer else None, config.private_context_file])
+
+
+def verify_edition_budget(db, config, context, cycle, *, enroll=False):
+    if not cycle:
+        if config.budget.edition_tokens is not None:
+            raise ValueError("A shared edition budget needs a cycle.")
+        return
+    scopes = edition_workflows(config.server.namespace, context, cycle)
+    present = db.execute("SELECT 1 FROM sqlite_master WHERE name='qualified_edition_budgets'").fetchone()
+    if not present and config.budget.edition_tokens is None:
+        return
+    if not present and not enroll:
+        raise ValueError("This edition has no enrolled token policy.")
+    if not present:
+        db.execute("CREATE TABLE IF NOT EXISTS qualified_edition_budgets(edition TEXT PRIMARY KEY, policy TEXT NOT NULL)")
+    edition = scopes["knowledge"]
+    row = db.execute("SELECT policy FROM qualified_edition_budgets WHERE edition=?", (edition,)).fetchone()
+    if row is None and config.budget.edition_tokens is None:
+        return
+    wanted = edition_policy(config)
+    if row is None and enroll:
+        qualified = db.execute("SELECT 1 FROM sqlite_master WHERE name='qualified_runs'").fetchone()
+        if qualified and db.execute("SELECT 1 FROM qualified_runs WHERE workflow IN (?,?,?)",
+                                    tuple(scopes.values())).fetchone():
+            raise ValueError("Use the explicit budget transition for this retained edition.")
+        db.execute("INSERT OR IGNORE INTO qualified_edition_budgets VALUES(?,?)", (edition, wanted))
+        row = db.execute("SELECT policy FROM qualified_edition_budgets WHERE edition=?", (edition,)).fetchone()
+    if row != (wanted,):
+        raise ValueError("The edition token policy and original model and authority settings must match.")
+
+
+def effective_configuration(db, workflow):
+    return db.execute("""
+        SELECT CASE WHEN t.workflow IS NULL THEN q.configuration
+                    WHEN q.configuration=t.original THEN t.target END
+          FROM qualified_runs q LEFT JOIN qualified_budget_transitions t ON q.workflow=t.workflow
+         WHERE q.workflow=?
+    """, (workflow,)).fetchone()
+
+
 def open_worker_ledgers(state, adapter, budget):
     """Share recovery checks and budget accounting with the pre-admission source review."""
     journal = state / "activity-journal.db"
@@ -248,16 +318,15 @@ class Runtime:
                     PRIMARY KEY(workflow, receipt));
                 CREATE TABLE IF NOT EXISTS qualified_runs(
                     workflow TEXT PRIMARY KEY, configuration TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS qualified_budget_transitions(
+                    workflow TEXT PRIMARY KEY, original TEXT NOT NULL, target TEXT NOT NULL,
+                    prior_budget TEXT NOT NULL, new_budget TEXT NOT NULL, historical_holds TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS qualified_cycle_stages(
                     cycle TEXT NOT NULL, stage TEXT NOT NULL, workflow TEXT NOT NULL,
                     PRIMARY KEY(cycle, stage));
             """)
         self.truth = TruthLoop(self.journal)
-        self.model_config_pin = digest({
-            "model_routing": wire(self.config.models), "budget": wire(self.config.budget),
-            "live_models": self.config.live_models,
-            **({"truth_inbox": self.config.truth.inbox} if self.config.truth else {}),
-        })
+        self.model_config_pin = model_configuration(self.config)
         self.inbox = OfflineKnowledgeInbox(self.state / "inbox-snapshots")
         self.content = edition_content(self.state)
         self.reports = RunReports(self.state / "reports")
@@ -287,14 +356,21 @@ class Runtime:
                 or runtime.workflow_id != self.workflow_id(admission)):
             raise ApplicationError("No matching admitted workload", non_retryable=True)
         options = digest([request.binding, self.model_config_pin])
+        def binding(db):
+            row = effective_configuration(db, runtime.workflow_id)
+            if row == (options,):
+                try:
+                    verify_edition_budget(db, self.config, admission.context, admission.cycle_id)
+                except ValueError as error:
+                    raise ApplicationError("The edition model and authority settings changed", non_retryable=True) from error
+            return row
+
         transaction = self.journal.current.get()
         if transaction is None:
             with closing(self.journal.connect()) as db:
-                row = db.execute("SELECT configuration FROM qualified_runs WHERE workflow=?",
-                                 (runtime.workflow_id,)).fetchone()
+                row = binding(db)
         else:
-            row = transaction.execute("SELECT configuration FROM qualified_runs WHERE workflow=?",
-                                      (runtime.workflow_id,)).fetchone()
+            row = binding(transaction)
         if row != (options,):
             raise ApplicationError("Admitted inputs or model settings changed since start", non_retryable=True)
         return admission
@@ -309,6 +385,21 @@ class Runtime:
         edition = admission.edition.edition if isinstance(admission, OpportunityAdmission) else admission.source.edition
         return [row for row in operator_data(self.content, {"prior_edition": edition}, admission.context.cutoff)
                 if row.get("status") == "true"]
+
+    def budget_port(self, admission, workflow_id=None):
+        transaction = self.journal.current.get()
+        if transaction is None:
+            with closing(self.journal.connect()) as db, db:
+                verify_edition_budget(db, self.config, admission.context, admission.cycle_id, enroll=True)
+        else:
+            verify_edition_budget(transaction, self.config, admission.context, admission.cycle_id, enroll=True)
+        if workflow_id is not None:
+            if self.config.budget.edition_tokens is None:
+                return self.ledger.scoped(workflow_id)
+            if workflow_id != self.workflow_id(admission):
+                raise ValueError("The scoped workflow does not match the shared edition admission.")
+        return edition_budget_port(self.ledger, self.config.server.namespace, admission.kind,
+                                   admission.context, admission.cycle_id)
 
     def workload(self, admission: Admission, workflow_id):
         if admission.private_context:
@@ -326,7 +417,7 @@ class Runtime:
             if any(budget != cap for budget in saved):
                 raise ValueError("The admitted budget is not supported by the saved matured YT proceeds.")
         review = self.config.trust.verifier(self.root, self.journal.receipt_ledger(workflow_id + "/review"))
-        model = self.ledger.scoped(workflow_id)
+        model = self.budget_port(admission, workflow_id)
         if self.config.live_models and (self.config.server.auth == "local-dev" or admission.private_context):
             model = LivePrompts(model, admission, self.content)
         feedback = self.truth.feedback(workflow_id)
@@ -499,8 +590,9 @@ class Runtime:
         state = admission.state()
         options = digest([pin, self.model_config_pin])
         with closing(self.journal.connect()) as db, db:
+            verify_edition_budget(db, self.config, admission.context, admission.cycle_id, enroll=True)
             db.execute("INSERT OR IGNORE INTO qualified_runs VALUES (?,?)", (workflow_id, options))
-            row = db.execute("SELECT configuration FROM qualified_runs WHERE workflow=?", (workflow_id,)).fetchone()
+            row = effective_configuration(db, workflow_id)
             if row != (options,):
                 raise ValueError("use the original inputs and model settings to continue this operation")
             if cycle := self.cycle_key(admission):

@@ -42,10 +42,12 @@ from . import edition_progress
 from .provider_routing import RoutedAdapter
 from .qualified_worker import (
     Runtime,
+    edition_budget_port,
     edition_content,
     load_admission,
     open_worker_ledgers,
     private_dir,
+    verify_edition_budget,
     worker_lease,
     workflow_identity,
     write_immutable,
@@ -281,7 +283,6 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None, *
                 if gate.channel != "human_approval":
                     raise ValueError(f"Unexpected pending input: {gate.channel}")
                 last = gate.token
-                edition_progress.emit(stage=runtime.admissions[key].kind, operation="awaiting_owner_review")
                 path = report.parent / "pending-review.json"
                 subject = (
                     values["artifact"].pin
@@ -316,6 +317,9 @@ async def wait_stage(runtime, handle, key, report, current, owner_review=None, *
                         **gate.payload,
                     ),
                 )
+                edition_progress.emit(stage=kind, operation="awaiting_owner_review")
+                edition_progress.milestone(f"{kind}/review", f"{kind.title()} is ready for your review. "
+                                          "The edition is waiting for your decision.")
                 if not owner_review and open_report:
                     open_review_report(runtime.state, current, report, kind, handle.result_run_id,
                                        gate.payload["binding_digest"])
@@ -376,6 +380,9 @@ def finish_empty_opportunity(runtime, current, handle, result, *, open_report=Fa
         raise ValueError("The current cycle and its completed Opportunity report must match the native result.")
     current["finished"] = "no new opportunities"
     save(runtime.state / "current.json", current)
+    edition_progress.milestone("opportunity/empty",
+                              "The editor kept no opportunities. There was nothing to send to planning." if decision is None
+                              else "No opportunities remained after review. There was nothing to send to planning.")
     print(f"No new opportunities to plan. Private report: {report}", flush=True)
     if open_report and MACOS_OPEN:
         try:
@@ -487,7 +494,9 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
         def review():
             packet = (pinned_packet(edition_content(state), inputs["private_context"])
                       if "private_context" in inputs else None)
-            port = ledger.scoped(scope)
+            with db:
+                verify_edition_budget(db, config, context, cycle, enroll=True)
+            port = edition_budget_port(ledger, config.server.namespace, "knowledge", context, cycle)
             if discovery:
                 from .source_discovery import discover_sources
 
@@ -520,6 +529,9 @@ def prepare_source_review(template, state, current, snapshots, *, discovery=Fals
 
         result = frozen(db, step, review)
     save(state / (step + ".json"), result)
+    if edition_progress.writer is not None:
+        summary = edition_progress.discovery_summary(result) if discovery else edition_progress.selection_summary(result)
+        edition_progress.milestone(step, summary)
     return result
 
 
@@ -612,6 +624,7 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
             )
         if not current.get("stages"):
             edition_progress.emit(stage="knowledge", operation="source_collection")
+            edition_progress.milestone("knowledge/intake", "Knowledge is checking the public sources for this edition.")
             prior_reviews = (state / "source-selection.json", state / "source-discovery.json")
             if owner_review or any(path.exists() and read(path)["cycle"] == cycle for path in prior_reviews):
                 snapshots = saved_snapshots(state, cycle, catalog)
@@ -636,7 +649,9 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
             context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
             if catalog == GPU_MARKET_CATALOG:
                 edition_progress.emit(stage="knowledge", operation="world_research")
-                prepare_world_research(template, state, current, snapshots, selection, context)
+                ballot = prepare_world_research(template, state, current, snapshots, selection, context)
+                if edition_progress.writer is not None and ballot is not None:
+                    edition_progress.milestone("knowledge/world", edition_progress.world_summary(ballot))
             manifest = knowledge(
                 state,
                 cycle,
@@ -663,6 +678,10 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
             result = previous = None
             for kind in ("knowledge", "opportunity", "plan"):
                 edition_progress.emit(stage=kind, operation="stage_workflow")
+                if kind == "opportunity":
+                    edition_progress.milestone("opportunity/scouting", "Opportunity is checking the approved edition for ideas.")
+                elif kind == "plan":
+                    edition_progress.milestone("plan/drafting", "Planning is preparing a draft from the reviewed opportunities.")
                 key = current["stages"].get(kind)
                 if key is None:
                     if owner_review:
@@ -716,6 +735,9 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                     )
                     if approved:
                         save(state / "approved-edition.json", decision.artifact.pin.model_dump())
+                        edition_progress.milestone("knowledge/decision", "You approved Knowledge. Opportunity can now use "
+                                                  "the approved edition." if outcome == FinalReviewOutcome.APPROVE else
+                                                  "You approved changes to Knowledge. Opportunity can now use the revised edition.")
                 elif kind == "opportunity":
                     approved = outcome in (FinalReviewOutcome.APPROVE, FinalReviewOutcome.CHANGE) and result.get(
                         "committed_digest"
@@ -723,12 +745,17 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                     if finish_empty_opportunity(runtime, current, handle, result,
                                                 open_report=bool(owner_review and owner_review.artifact_click)):
                         return
+                    if (result.get("shortlist") == () and result.get("failures") and not outcome
+                            and "plan" not in current["stages"]):
+                        edition_progress.emit(no_shortlist=True)
                     tested_leads = {row.idea.id for row in result.get("shortlist", ())}
                     research = any(gap.discriminator == "conditional_research" and gap.candidate.id in tested_leads
                                    for gap in result.get("gaps", ()))
                     if approved and previous.edition.offer_evidence is not None and not (result.get("cases") or research):
                         current["finished"] = "no actionable opportunities"
                         save(state / "current.json", current)
+                        edition_progress.milestone("opportunity/empty", "The reviewed opportunities supported no plan actions. "
+                                                  "The edition ended at Opportunity.")
                         print(f"The reviewed opportunities have no supported plan actions. Read the gaps in {report}.", flush=True)
                         return
                 else:
@@ -740,6 +767,8 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                         if receipt:
                             current.update(finished=f"{kind}: rejected", rejection_receipt=receipt)
                             save(state / "current.json", current)
+                            edition_progress.milestone(f"{kind}/decision", f"You declined {kind.title()}. "
+                                                      "The edition ended at your decision.")
                             print(f"You rejected {kind.title()}. Private report: {report}", flush=True)
                             return
                     current["finished"] = f"{kind}: no signed output"
@@ -766,6 +795,8 @@ async def run_cycle(template, *, collect_only=False, select_sources_only=False, 
                 raise ValueError("The final report does not confirm three approvals and a private plan")
             current["finished"] = "approved research plan" if research_only else "approved"
             save(state / "current.json", current)
+            edition_progress.milestone("plan/approved", "You approved a plan for further research." if research_only else
+                                      "You approved the plan. The edition is complete.")
             print(f"Three stages approved. Private report: {report}", flush=True)
         finally:
             provider.shutdown()

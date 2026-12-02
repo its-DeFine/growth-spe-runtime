@@ -5,8 +5,10 @@ import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -124,7 +126,7 @@ def test_config_selects_transport_and_parses_recorded_usage(monkeypatch, role, s
         assert body not in kwargs["input"] and REQUEST["question"] in kwargs["input"]
         assert "--no-session-persistence" in argv or "--ephemeral" in argv
         assert "SPE_TEST_OPENAI" not in kwargs["env"]
-        assert kwargs["timeout"] == (600 if options.get("reasoning_effort") == "xhigh" else 120)
+        assert kwargs["timeout"] == (1800 if options.get("reasoning_effort") == "xhigh" else 120)
         if name == "codex":
             assert argv[argv.index("-m") + 1] == route_config.providers["codex"].model
             overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
@@ -214,7 +216,7 @@ sys.exit(27 if {case!r} == "nonzero" else 0)
 
     def scaled_run(argv, **kwargs):
         # Exercise real pipes, process kill, return code and TimeoutExpired.stdout.
-        # The former 120 seconds scale to .30s; the xhigh 600 seconds scale to 1.50s.
+        # The former 120 seconds scale to .30s; the xhigh 1800 seconds scale to 4.50s.
         deadlines.append(kwargs["timeout"])
         kwargs["timeout"] = kwargs["timeout"] / 400 if case == "slow" else .45
         return actual_run(argv, **kwargs)
@@ -237,7 +239,7 @@ sys.exit(27 if {case!r} == "nonzero" else 0)
         assert result.output == {"recorded": True}
         assert (result.usage.tokens.input_tokens, result.usage.tokens.output_tokens) == (10, 2)
         assert invoke() == result
-    assert deadlines == [600]
+    assert deadlines == [1800]
 
 
 def test_provider_wait_obeys_remaining_temporal_activity_deadline():
@@ -252,6 +254,232 @@ def test_provider_wait_obeys_remaining_temporal_activity_deadline():
     env.info = replace(env.info, start_to_close_timeout=timedelta(seconds=15))
     with pytest.raises(ProviderCompletionError, match="activity deadline expired"):
         env.run(subscription_timeout, route)
+    # Third of three serialized scouts: two siblings already used their entire turns.
+    env.info = replace(env.info, started_time=now - timedelta(seconds=3660),
+                       scheduled_time=now - timedelta(seconds=3660),
+                       start_to_close_timeout=timedelta(seconds=5490),
+                       schedule_to_close_timeout=timedelta(seconds=5640))
+    assert env.run(subscription_timeout, route) == 1800
+
+
+def test_qualified_model_deadlines_follow_the_work_in_each_activity(monkeypatch):
+    from spe_runtime.v2 import native_workflow as native
+
+    operation = native.WorkloadRun(
+        native.RunInput("opportunity", "fixture", {}, metadata={"qualified_report": True}),
+        native.Gates(), named_activities=True,
+    )
+    operation.values["shortlist"] = ["one", "two", "three"]
+    monkeypatch.setattr(native.workflow, "patched", lambda patch: True)
+    monkeypatch.setattr(native.workflow, "start_activity", lambda *args, **kwargs: kwargs)
+    for name, attempt in {
+        "plan_writer": 1830, "reviewer": 1830, "reviewer_again": 1830, "synthesis_editor": 1830,
+        "challenger": 5490, "triage": 5490, "desk/livepeer": 7320,
+        "admit": 150, "final_review": 150, "commit_edition": 30,
+    }.items():
+        command = operation.activity(name, desk=name.startswith("desk/"))
+        assert command["start_to_close_timeout"] == timedelta(seconds=attempt)
+        total = attempt + 150 if attempt >= 1800 else attempt * 4
+        assert command["schedule_to_close_timeout"] == timedelta(seconds=total)
+
+
+@pytest.mark.parametrize("stage", ["opportunity", "knowledge"])
+def test_qualified_fanout_runs_independent_models_together(tmp_path, monkeypatch, stage):
+    from conftest import TEMPORAL
+    from support import local_server
+
+    from spe_runtime.v2.native_worker import make_worker, start_workload
+    from spe_runtime.v2.opportunity_scouts import SCOUT_ROLES, SHORTLIST_NODE
+    from spe_runtime.v2.routes import DayRoute
+    from spe_runtime.v2.skeleton import DESKS
+
+    if not TEMPORAL.is_file():
+        pytest.skip("The local Temporal server is required")
+    routes = config().model_dump(mode="json")
+    routes["providers"]["codex"]["reasoning_effort"] = "xhigh"
+    routes["roles"].update({role: {"primary": "codex"} for role in SCOUT_ROLES})
+    members = SCOUT_ROLES if stage == "opportunity" else DESKS
+    broker = ProviderLedger(tmp_path / "provider.db", RoutedAdapter(ModelRouting.model_validate(routes), enabled=True),
+                            Budget(stage_tokens=2000, monthly_tokens=2000))
+    fixture = tmp_path / "codex"
+    tape = "\n".join(json.dumps(event) for event in NATIVE_TURN)
+    fixture.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+root = Path({str(tmp_path)!r})
+member = json.loads(sys.stdin.read().splitlines()[-1])["member"]
+started = time.monotonic()
+(root / (member + ".started")).touch()
+while len(list(root.glob("*.started"))) < {len(members)} and time.monotonic() < started + 1.0:
+    time.sleep(.01)
+time.sleep(.2)
+(root / (member + ".result")).write_text(json.dumps([started, time.monotonic(), os.getcwd()]))
+print({tape!r}, flush=True)
+""")
+    fixture.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    native_run = subprocess.run
+    deadlines = []
+
+    def scaled_run(args, **kwargs):
+        if args[0] == "codex":
+            # The released 150s Activity clips the process to .15s on this clock.
+            deadlines.append(kwargs["timeout"])
+            kwargs["timeout"] /= 1000
+        return native_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", scaled_run)
+
+    def analyze(member):
+        def run(state):
+            role = member if stage == "opportunity" else "desk_analyst"
+            request = {**REQUEST, "member": member}
+            if stage == "knowledge":
+                request["desk"] = member
+            result = broker.scoped(stage).call(role, request, call_id=member)
+            assert result.output == {"recorded": True}
+            return {}
+        return run
+
+    if stage == "opportunity":
+        steps = {role: analyze(role) for role in members}
+        steps[SHORTLIST_NODE] = lambda state: {}
+        kind = "shortlist"
+    else:
+        steps = {"desk/" + member: analyze(member) for member in members}
+        steps.update(route_day=lambda state: {"day_route": DayRoute.REPORT}, join_desks=lambda state: {})
+        kind = "desks"
+    workload = Workload(kind, dict, steps, metadata={"stage": stage, "qualified_report": True})
+    handler = ActivityWorker(ActivityJournal(tmp_path / "activity.db"), {"fixture": workload},
+                             report=lambda request, runtime: None)
+
+    async def exercise():
+        async with local_server(tmp_path) as env, make_worker(env.client, "scouts", handler):
+            handle = await start_workload(env.client, "scouts", "scout-deadlines", "fixture", workload,
+                                          {"bundle": {}, "world_digest": "a" * 64})
+            await asyncio.wait_for(handle.result(), timeout=15)
+            history = await handle.fetch_history()
+            for event in history.events:
+                if event.HasField("activity_task_scheduled_event_attributes"):
+                    scheduled = event.activity_task_scheduled_event_attributes
+                    name = scheduled.activity_type.name.split(".")[-1]
+                    if name in (*members, SHORTLIST_NODE):
+                        attempt = 1830 * len(members) if name in members else 1830
+                        assert scheduled.start_to_close_timeout.seconds == attempt
+                        assert scheduled.schedule_to_close_timeout.seconds == attempt + 150
+
+    asyncio.run(exercise())
+    assert deadlines == [1800] * len(members)
+    intervals = [json.loads((tmp_path / (member + ".result")).read_text()) for member in members]
+    overlap = sum(start <= max(row[0] for row in intervals) < end for start, end, _ in intervals)
+    assert overlap == len(members)
+    assert len({cwd for _, _, cwd in intervals}) == len(members)
+
+
+@pytest.mark.parametrize("case", ["enough_after_settlement", "full_after_settlement", "orphan"])
+def test_multiprocess_scout_reservations_hold_caps_and_deduplicate(tmp_path, case):
+    routes = config().model_dump(mode="json")
+    roles = ["buyer_scout", "capability_scout", "market_transfer_scout"]
+    routes["roles"].update({role: {"primary": "codex"} for role in roles})
+    encoded = json.dumps(routes)
+    budget = Budget(stage_tokens=700, edition_tokens=600, monthly_tokens=650)
+    ProviderLedger(tmp_path / "ledger.db", RoutedAdapter(ModelRouting.model_validate(routes)), budget)
+    program = tmp_path / "attempt.py"
+    program.write_text("""
+import json,sys,time
+from datetime import UTC,datetime
+from pathlib import Path
+from spe_runtime.v2.model_port import CostGateClosed, ModelReply
+from spe_runtime.v2.provider_ledger import Budget, ProviderLedger
+from spe_runtime.v2.provider_routing import ModelRouting, RoutedAdapter, usage_for
+root=Path(__file__).parent
+role,ident,month,tag,measured,routes,budget=sys.argv[1:]
+import spe_runtime.v2.provider_ledger as storage
+wait_for_capacity=storage.wait_for_provider
+def observed_wait(*args):
+    (root/(tag+'.waiting')).write_text('waiting')
+    return wait_for_capacity(*args)
+storage.wait_for_provider=observed_wait
+class Offline(RoutedAdapter):
+    def invoke_route(self, call, route, prompt):
+        with (root / (ident + '.sends')).open('a') as f:
+            print('sent', file=f)
+        deadline=time.monotonic()+12
+        while not (root / (ident + '.release')).exists():
+            if time.monotonic()>deadline: raise TimeoutError()
+            time.sleep(.02)
+        return ModelReply(output={'recorded':True}, usage=usage_for(call,route,(int(measured),2)))
+adapter=Offline(ModelRouting.model_validate_json(routes),enabled=True)
+ledger=ProviderLedger(root/'ledger.db',adapter,Budget.model_validate_json(budget),
+                      clock=lambda: datetime(2027,int(month),1,tzinfo=UTC))
+try:
+    ledger.for_edition(('knowledge','opportunity','plan')).scoped('opportunity').call(role,{},call_id=ident)
+    status='measured'
+except CostGateClosed as err:
+    status=err.codes[0]
+(root / (tag+'.status')).write_text(status)
+""")
+    processes = []
+    actual = 10 if case == "enough_after_settlement" else 250
+
+    def start(role, ident, tag, month=2):
+        proc = subprocess.Popen([sys.executable, str(program), role, ident, str(month), tag,
+                                 str(actual), encoded, budget.model_dump_json()],
+                                env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
+        processes.append(proc)
+        return proc
+
+    def wait_file(name):
+        path = tmp_path / name
+        deadline = time.monotonic() + 8
+        while not path.exists() or not path.stat().st_size:
+            assert time.monotonic() < deadline, name
+            time.sleep(.02)
+        return path.read_text()
+
+    try:
+        first = start(roles[0], "first", "original")
+        assert wait_file("first.sends") == "sent\n"
+        duplicate = start(roles[0], "first", "duplicate")
+        if case == "orphan":
+            start(roles[1], "second", "second")
+            assert wait_file("second.sends") == "sent\n"
+            assert wait_file("duplicate.waiting") == "waiting"
+            first.kill()
+            first.wait(timeout=5)
+            assert wait_file("duplicate.status") == "call_outcome_unknown"
+            start(roles[2], "third", "unrelated")
+            assert wait_file("unrelated.status") == "previous_usage_unresolved_or_above_bound"
+            (tmp_path / "second.release").touch()
+            assert wait_file("second.status") == "measured"
+            start(roles[2], "third", "next-month", month=3)
+            assert wait_file("next-month.status") == "previous_usage_unresolved_or_above_bound"
+            assert not (tmp_path / "third.sends").exists()
+        else:
+            start(roles[1], "second", "second")
+            assert wait_file("second.sends") == "sent\n"  # 544 of 600 tokens reserved.
+            start(roles[2], "third", "third")
+            assert wait_file("third.waiting") == "waiting"
+            # A third full 272-token reservation cannot fit before one peer settles.
+            with sqlite3.connect(tmp_path / "ledger.db") as db:
+                assert db.execute("SELECT SUM(tokens) FROM provider_reservations").fetchone() == (544,)
+            (tmp_path / "first.release").touch()
+            assert wait_file("duplicate.status") == "measured"
+            (tmp_path / "second.release").touch()
+            if case == "enough_after_settlement":
+                assert wait_file("third.sends") == "sent\n"
+                (tmp_path / "third.release").touch()
+                assert wait_file("third.status") == "measured"
+            else:
+                assert wait_file("third.status") == "projected_usage_above_ceiling"
+                assert not (tmp_path / "third.sends").exists()
+        duplicate.wait(timeout=4)
+        assert (tmp_path / "first.sends").read_text() == "sent\n"
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
 
 
 class RecordedMeterAdapter(RoutedAdapter):
@@ -320,6 +548,25 @@ def test_ended_activity_does_not_start_a_queued_provider_call(tmp_path, end):
     retry.info = replace(current, attempt=2)
     assert asyncio.run(retry.run(worker.step, request)) == {"done": True}
     assert adapter.sent == ["queued"]
+
+
+def test_activity_deadline_stops_wait_for_a_live_physical_reservation(tmp_path):
+    from spe_runtime.v2.provider_concurrency import new_provider_lease
+
+    ledger = ProviderLedger(tmp_path / "ledger.db", RecordedMeterAdapter(),
+                            Budget(stage_tokens=1000, monthly_tokens=1000))
+    env = ActivityEnvironment()
+    env.info = replace(env.info, started_time=datetime.now(UTC) - timedelta(seconds=3),
+                       start_to_close_timeout=timedelta(seconds=1))
+    with new_provider_lease(ledger.path) as physical, closing(ledger.connect()) as db:
+        db.execute("INSERT INTO provider_calls VALUES ('another','open','2027-01',?,'tokens',NULL,NULL,NULL)",
+                   ("a" * 64,))
+        db.execute("INSERT INTO provider_reservations VALUES ('another','open',272,?,'scout:buyer_scout')",
+                   (physical,))
+        with pytest.raises(asyncio.CancelledError, match="before provider dispatch"):
+            env.run(call, ledger, "stage", "queued")
+        assert db.execute("SELECT id FROM provider_calls").fetchall() == [("open",)]
+    assert not ledger.adapter.sent
 
 
 def test_token_fallback_and_monthly_limit_survive_reopen(tmp_path):
@@ -459,6 +706,22 @@ def test_operator_replaces_only_bound_research_once_and_carries_full_reserve(los
     call(ledger, "third", "new-month")
 
 
+def test_prewarm_never_dispatches_a_fresh_original_or_reuses_a_different_reply(lost_discovery):
+    ledger, adapter, _, _, terms = lost_discovery
+    scope, original, fingerprint, month, reserve = terms
+    replacement = ledger.authorize_research_replacement(*terms)
+    kwargs = {"slot": "primary", "require_replacement": fingerprint}
+    request = {"task": "choose_discovery_searches"}
+    for call_id, body in [("missing", request), ("confirmed-0", request), (original, {"changed": True})]:
+        with pytest.raises(CostGateClosed, match="expected_original_uncertainty_missing"):
+            ledger.call(scope, "desk_analyst", body, call_id=call_id, **kwargs)
+    # A scout cannot obtain a discovery grant simply by supplying a syntactically valid ID.
+    with pytest.raises(ValueError, match="supported subscription research call"):
+        ledger.authorize_research_replacement(scope, "s13a:" + digest("other"), fingerprint, month, reserve)
+    answer = ledger.call(scope, "desk_analyst", request, call_id=original, **kwargs)
+    assert answer.call.call_id == replacement and len(adapter.sent) == 6
+
+
 def test_authorized_replacement_never_redispatches_after_a_second_lost_reply(lost_discovery, monkeypatch):
     ledger, adapter, discover, old, terms = lost_discovery
     replacement = ledger.authorize_research_replacement(*terms)
@@ -513,3 +776,64 @@ if __name__ == "__main__":
     policy = Budget(stage_tokens=1000, monthly_tokens=1000)
     ledger = ProviderLedger(Path(sys.argv[1]), RecordedMeterAdapter(kill=True), policy)
     call(ledger, "edition", "uncertain")
+
+
+def test_shared_edition_charges_intake_and_all_stages_across_months(tmp_path):
+    from spe_runtime.v2.live_inputs import knowledge_context
+    from spe_runtime.v2.qualified_worker import edition_budget_port
+
+    path = tmp_path / "historical.db"
+    adapter = RecordedMeterAdapter()
+    clock = [datetime(2025, 4, 30, tzinfo=UTC)]
+    policy = Budget(stage_tokens=479, edition_tokens=479, monthly_tokens=583)
+
+    def port(cycle, kind, *, legacy=False):
+        settings = Budget(stage_tokens=479, monthly_tokens=583) if legacy else policy
+        ledger = ProviderLedger(path, adapter, settings, clock=lambda: clock[0])
+        context = knowledge_context(cycle, clock[0]).model_copy(update={"operation_id": f"{cycle}-{kind}"})
+        return edition_budget_port(ledger, "default", kind, context, cycle)
+
+    # Same stage and ledger as the product's pre-admission source review.
+    port("alpha", "knowledge", legacy=True).call("reviewer", REQUEST, call_id="intake")
+    port("alpha", "opportunity").call("reviewer", REQUEST, call_id="scout")
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        port("alpha", "plan").call("reviewer", REQUEST, call_id="over-edition")
+    port("beta", "plan").call("reviewer", REQUEST, call_id="plan")
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        port("beta", "knowledge").call("reviewer", REQUEST, call_id="over-month")
+    clock[0] += timedelta(days=1)
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        port("alpha", "plan").call("reviewer", REQUEST, call_id="still-over-edition")
+    port("beta", "plan").call("reviewer", REQUEST, call_id="second-month")
+    with pytest.raises(CostGateClosed, match="edition_requires_bound_token_route"):
+        call(ProviderLedger(path, adapter, policy), "unbound", "extra")
+    assert adapter.sent == ["intake", "scout", "plan", "second-month"]
+
+
+def test_concurrent_stage_attempts_share_one_edition_headroom(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    adapter = RecordedMeterAdapter()
+    path = tmp_path / "calls.db"
+    budget = Budget(edition_tokens=375, stage_tokens=700, monthly_tokens=900)
+    scopes = ("knowledge", "opportunity", "plan")
+    ledgers = [ProviderLedger(path, adapter, budget).for_edition(scopes) for _ in range(2)]
+    ready = Barrier(2)
+    def attempt(pair):
+        ledger, stage = pair
+        ready.wait(2)
+        try:
+            call(ledger, stage, stage)
+        except CostGateClosed as error:
+            return error.codes
+        return []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(attempt, zip(ledgers, scopes[:2], strict=True)))
+    assert sum(not codes for codes in outcomes) == 1
+    assert len(adapter.sent) == 1
+    # Other callers may configure a tighter stage cap as an additional guard.
+    narrower = Budget(edition_tokens=600, stage_tokens=375, monthly_tokens=900)
+    same = ProviderLedger(path, adapter, narrower).for_edition(scopes)
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        call(same, adapter.sent[0], "stage-full")

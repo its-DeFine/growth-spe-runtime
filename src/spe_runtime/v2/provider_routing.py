@@ -19,6 +19,7 @@ from .contracts import ID, Closed, Pin
 from .evaluation import CostCeiling, CostUsage, TokenUsage, UsageRecord
 from .model_port import ROLE_TABLE, AdapterNotConfigured, ModelCall, ModelReply, Slot
 from .review_rubrics import EVIDENCE_CRITERIA, EVIDENCE_RUBRIC, OPPORTUNITY_CRITERIA, OPPORTUNITY_RUBRIC
+from .skeleton import DESK_TIMEOUT
 
 EnvRef = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 Positive = Annotated[int, Field(gt=0)]
@@ -33,7 +34,9 @@ class ProviderCompletionError(AdapterNotConfigured):
 
 
 def subscription_timeout(route: ProviderRoute) -> float:
-    seconds = 600 if route.transport == "codex" and route.reasoning_effort == "xhigh" else 120
+    seconds = 120
+    if route.transport == "codex" and route.reasoning_effort == "xhigh":
+        seconds = DESK_TIMEOUT.total_seconds()
     if activity.in_activity():
         info = activity.info()
         now = datetime.now(UTC)

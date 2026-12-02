@@ -9,8 +9,11 @@ import socket
 import sys
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 from temporalio import activity
+from temporalio.api.common.v1 import Payloads, WorkflowExecution
+from temporalio.api.workflowservice.v1 import SignalWorkflowExecutionRequest
 from temporalio.client import (
     Schedule,
     ScheduleActionStartWorkflow,
@@ -27,7 +30,7 @@ from temporalio.service import RPCError
 from temporalio.worker import Worker
 
 from . import edition_progress
-from .edition_clock import ADVANCE, DAILY, EditionClock
+from .edition_clock import ADVANCE, DAILY, UPDATE, EditionClock
 from .live_cycle import RunnerBusy, load_cycle, read, runner_lease, scheduled_terminal
 from .private_context import external_location
 from .qualified_worker import private_dir, write_immutable
@@ -116,10 +119,30 @@ class EditionDriver:
 
     async def monitor(self, child, receiver, cycle, slot):
         status = {"cycle": cycle, "stage": None, "operation": "reserved", "agent_role": None}
-        scope = active_row = reason = None
+        scope = reason = reason_role = None
+        active_rows = {}
         seen = set()
         info = activity.info()
-        handle = activity.client().get_workflow_handle(info.workflow_id, run_id=info.workflow_run_id)
+        client = activity.client()
+
+        async def publish(key, message):
+            if key in seen:
+                return
+            # The service deduplicates this logical signal even if a replacement worker resends it.
+            request = SignalWorkflowExecutionRequest(
+                namespace=client.namespace, workflow_execution=WorkflowExecution(
+                    workflow_id=info.workflow_id, run_id=info.workflow_run_id),
+                identity=client.identity, signal_name=UPDATE,
+                request_id=str(uuid5(NAMESPACE_URL, f"{info.workflow_run_id}/{key}")),
+                input=Payloads(payloads=await client.data_converter.encode([message])),
+            )
+            try:
+                await client.workflow_service.signal_workflow_execution(request, retry=True, timeout=timedelta(seconds=2))
+            except RPCError:
+                return  # Reporting cannot change the result of the edition.
+            seen.add(key)
+            status["summary"] = message
+
         while True:
             while True:
                 try:
@@ -128,31 +151,60 @@ class EditionDriver:
                     break
                 if "stage" in event:
                     if event["stage"] != status["stage"]:
-                        scope = None
+                        scope = reason = reason_role = None
                     status.update(stage=event["stage"], agent_role=None, desk=None)
-                    active_row = None
-                    milestone = (event["stage"], event["operation"])
-                    if milestone not in seen:
-                        seen.add(milestone)
-                        try:
-                            await handle.signal(EditionClock.milestone, args=milestone, rpc_timeout=timedelta(seconds=2))
-                        except RPCError:
-                            pass  # The heartbeat and terminal result still report the observed state.
-                if "reason" in event:
-                    # A native stage may subsequently report only a generic stopped state.
-                    reason = reason or event["reason"]
-                if "active_row" in event:
-                    active_row = event["active_row"]
-                    if active_row is not None:
-                        reason = None
+                if "milestone" in event:
+                    await publish(event["milestone"], event["summary"])
+                if event.get("no_shortlist"):
+                    status["no_shortlist"] = True
                 if "scope" in event:
                     scope = event["scope"]
+                if "reason" in event and reason is None:
+                    # A later generic stage error must preserve the physical sender's failure and role.
+                    reason = event["reason"]
+                    reason_role = event.get("agent_role", status.get("agent_role"))
+                if "active_row" in event:
+                    rows = active_rows.setdefault(scope, {})
+                    actor = {k: event.get(k) for k in ("agent_role", "desk")}
+                    if event["active_row"] is not None:
+                        rows[event["active_row"]] = actor
+                    elif "finished_row" in event:
+                        rows.pop(event["finished_row"], None)
+                    else:
+                        # Older (serialized) children finish without a row ID.
+                        matches = [rowid for rowid, previous in rows.items() if previous == actor]
+                        if len(matches) == 1:
+                            rows.pop(matches[0])
                 status.update((k, event[k]) for k in ("operation", "agent_role", "desk") if k in event)
-            status["calls"] = edition_progress.counts(self.state, scope,
-                                                    active_row if child.returncode is None else None)
+            calls = edition_progress.counts(self.state, scope, active_rows.get(scope) if child.returncode is None else None,
+                                            include_agents=True)
+            status["active_agents"] = calls.pop("active_agents") if calls is not None else None
+            status["calls"] = calls
+            agents = status["active_agents"] or []
+            if len(agents) == 1:
+                status.update(agents[0])
+            elif len(agents) > 1:
+                roles = {agent["agent_role"] for agent in agents}
+                status.update(agent_role=next(iter(roles)) if len(roles) == 1 else None, desk=None)
+                if (status["stage"] == "opportunity" and calls["in_flight"] == 3
+                        and roles == {"capability_scout", "buyer_scout", "market_transfer_scout"}):
+                    await publish("opportunity/parallel", "Three Opportunity scouts are running at the same time.")
+                if (status["stage"] == "knowledge" and calls["in_flight"] == 4
+                        and {agent["desk"] for agent in agents} == edition_progress.DESKS):
+                    await publish("knowledge/parallel", "Four Knowledge desks are running at the same time.")
+            for index, replacement in enumerate((status["calls"] or {}).get("research_replacements", ())):
+                if replacement["status"] == "completed":
+                    message = "The authorized replacement call returned a reply."
+                    if (measured := replacement["measured_tokens"]) is not None:
+                        message += f" It used {measured} measured tokens."
+                    message += f" The original call still holds {replacement['original_tokens_held']} tokens with unknown usage."
+                    await publish(f"{scope}/replacement/{index}/completed", message)
             if child.returncode is not None:
                 if child.returncode:
                     status["reason"] = reason or "stage_error_needs_inspection"
+                    if reason_role:
+                        status["agent_role"] = reason_role
+                    await publish("stopped", edition_progress.stop_summary(status))
                     raise ApplicationError(
                         f"{status['stage'] or 'edition'} / {status['operation']}: {status['reason'].replace('_', ' ')}",
                         status, non_retryable=True,

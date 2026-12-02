@@ -8,6 +8,7 @@ from temporalio.exceptions import ApplicationError
 
 DAILY = "spe.edition-clock.v1"
 ADVANCE = "spe.advance-edition.v1"
+UPDATE = "spe.edition-update.v2"
 
 
 @workflow.defn(name=DAILY)
@@ -19,6 +20,10 @@ class EditionClock:
             "stage_workflow", "awaiting_owner_review",
         ):
             workflow.set_current_details(f"{stage.title()} · {operation.replace('_', ' ')}")
+
+    @workflow.signal(name=UPDATE)
+    def edition_update(self, summary: str) -> None:
+        workflow.set_current_details(summary)
 
     @workflow.run
     async def run(self, anchor: str) -> dict:

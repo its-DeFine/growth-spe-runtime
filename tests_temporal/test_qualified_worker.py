@@ -369,3 +369,106 @@ def test_qualified_worker_runs_admitted_inputs_and_writes_private_report(tmp_pat
                 await confirm_result(handle, "knowledge", "absent-receipt", pin("unapproved"))
 
     asyncio.run(run())
+
+
+def test_budget_transition_preserves_both_retained_stages_and_holds(private_knowledge_config, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from temporalio.exceptions import ApplicationError
+    from test_providers import REQUEST, RecordedMeterAdapter
+
+    from spe_runtime.v2.edition_budget import token_status, transition
+    from spe_runtime.v2.execution import ActivityContext
+    from spe_runtime.v2.live_cycle import admit
+    from spe_runtime.v2.live_inputs import knowledge_context, opportunity
+    from spe_runtime.v2.model_port import AdapterNotConfigured, CostGateClosed
+    from spe_runtime.v2.native_workflow import StepInput
+    from spe_runtime.v2.provider_routing import ModelRouting
+
+    settings, first = private_knowledge_config
+    config = json.loads(settings.read_bytes())
+    fixture = Runtime(settings)
+    cycle = "fixture-shared-budget"
+    now = datetime(2025, 4, 30, tzinfo=UTC)
+    current = {"cycle": cycle, "started": now.isoformat()}
+    context = knowledge_context(cycle, now)
+    knowledge = fixture.admissions[first].model_copy(update={"cycle_id": cycle, "context": context})
+    parent = knowledge.prior_edition
+    decision = SimpleNamespace(artifact=SimpleNamespace(pin=parent, review=pin("review")),
+                               decision=FinalReviewOutcome.APPROVE, approved_digest=parent.sha256)
+    second = opportunity(fixture.content, knowledge, {"edition_decision": decision}, {})
+    stages = [admit(settings.parent, config, current, item) for item in (knowledge, second)]
+    adapter = RecordedMeterAdapter()
+    config.update(admissions=stages, models={**adapter.routing.model_dump(mode="json"), "shared_provider": "codex"})
+    adapter.routing = ModelRouting.model_validate_json(json.dumps(config["models"]))
+    settings.write_text(json.dumps(config))
+    old = Runtime(settings, adapter=adapter)
+    old.ledger.clock = lambda: now
+    # Persist qualified_runs using the supported stage start. Only the final network send is a fixture.
+    client = SimpleNamespace(start_workflow=AsyncMock())
+    for key in stages:
+        asyncio.run(old.start(client, key))
+    assert client.start_workflow.await_count == 2
+    with closing(old.journal.connect()) as db:
+        original = db.execute("SELECT * FROM qualified_runs ORDER BY workflow").fetchall()
+    discovery = old.budget_port(knowledge)
+    scout = old.budget_port(second)
+    ident = digest("fixture-discovery") + ":choose_discovery_searches"
+    question = {"task": "choose_discovery_searches"}
+    def offline_loss(*args):
+        raise AdapterNotConfigured("lost fixture reply")
+    with monkeypatch.context() as m:
+        m.setattr(adapter, "invoke_route", offline_loss)
+        with pytest.raises(AdapterNotConfigured):
+            discovery.call("desk_analyst", question, call_id=ident)
+    with closing(old.ledger.connect()) as db:
+        fingerprint, month = db.execute("SELECT fingerprint,month FROM provider_calls").fetchone()
+    old.ledger.authorize_research_replacement(discovery.scope, ident, fingerprint, month, 272)
+    discovery.call("desk_analyst", question, call_id=ident)
+    with monkeypatch.context() as m:
+        m.setattr(adapter, "invoke_route", offline_loss)
+        with pytest.raises(AdapterNotConfigured):
+            scout.call("reviewer", REQUEST, call_id="uncertain-scout")
+    with closing(old.ledger.connect()) as db:
+        debits = db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall()
+
+    proposed = settings.with_name("proposed.json")
+    budget = {"stage_tokens": 1200, "monthly_tokens": 2400, "edition_tokens": 1200}
+    proposed.write_text(json.dumps({**config, "budget": budget}))
+    target = Runtime(proposed, adapter=adapter)
+    request = StepInput(stages[1], "opportunity", "test", {}, None)
+    runtime = ActivityContext(second.context, target.workflow_id(second), "fixture-run", "fixture-step")
+    with pytest.raises(ApplicationError, match="settings changed"):
+        target.bound_admission(request, runtime)
+    changed = settings.with_name("changed.json")
+    changed.write_text(json.dumps({**config, "budget": budget, "live_models": True}))
+    with pytest.raises(ValueError, match="only token budget"):
+        transition(settings, changed, cycle)
+    for _ in range(2):
+        assert transition(settings, proposed, cycle)["enrolled_stages"] == 2
+    restored = Runtime(proposed, adapter=adapter)
+    assert restored.bound_admission(request, runtime) == second
+    with pytest.raises(ApplicationError, match="settings changed"):
+        old.bound_admission(request, runtime)
+    # A later stage has no original qualified_runs row. It still shares this edition's policy.
+    from spe_runtime.v2.qualified_worker import verify_edition_budget
+    future = second.context.model_copy(update={"operation_id": cycle + "-plan"})
+    with closing(restored.journal.connect()) as db:
+        verify_edition_budget(db, restored.config, future, cycle, enroll=True)
+        with pytest.raises(ValueError, match="policy"):
+            verify_edition_budget(db, old.config, future, cycle, enroll=True)
+    changed.write_text(json.dumps({**config, "budget": budget, "trust": {**config["trust"], "audience": "other"}}))
+    with pytest.raises(ValueError, match="policy"):
+        token_status(changed, cycle, now=now)
+    asyncio.run(restored.start(client, stages[1]))
+    with pytest.raises(CostGateClosed, match="unresolved"):
+        restored.budget_port(second).call("reviewer", REQUEST, call_id="unauthorized-new-call")
+    counts = token_status(proposed, cycle, now=now)
+    assert counts["edition"] == {"cap": 1200, "measured": 104, "held": 544, "held_calls": 2, "unquantified_calls": 0, "remaining": 552}
+    assert counts["month"] == {**counts["edition"], "cap": 2400, "remaining": 1752}
+    assert token_status(proposed, cycle, now=now + timedelta(days=1))["month"]["held"] == 0
+    with closing(restored.journal.connect()) as db, closing(restored.ledger.connect()) as ledger:
+        assert db.execute("SELECT * FROM qualified_runs ORDER BY workflow").fetchall() == original
+        assert ledger.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall() == debits
+        assert ledger.execute("SELECT count(*) FROM research_replacements").fetchone() == (1,)
