@@ -23,24 +23,11 @@ from .interfaces import (
     UsageLedger,
 )
 from .model_port import CostGateClosed, MeteredCallPort, ModelPortError
+from .review_rubrics import OPPORTUNITY_RUBRIC as RUBRIC
 from .routes import TriageRoute
 
 Gate = Literal["G1", "G2", "G3", "G4", "G5", "G6"]
 Verdict = Literal["pass", "fail", "unknown"]
-RUBRIC = Pin(
-    id="spe.rubric.v1",
-    version="1",
-    sha256=digest(
-        {
-            "G1": "grounded",
-            "G2": "charter goal",
-            "G3": "feasible",
-            "G4": "testable with stop rule",
-            "G5": "inside limits",
-            "G6": "challenged",
-        }
-    ),
-)
 
 
 class CriterionResult(Closed):

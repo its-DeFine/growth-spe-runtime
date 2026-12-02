@@ -18,12 +18,28 @@ import httpx
 import pytest
 from temporalio.testing import ActivityEnvironment
 
+from spe_runtime.contracts import digest
+from spe_runtime.v2.live_inputs import RUBRIC as EVIDENCE_RUBRIC
+from spe_runtime.v2.opportunity_triage import RUBRIC as OPPORTUNITY_RUBRIC
+
 from spe_runtime.v2.execution import Workload
 from spe_runtime.v2.model_port import AdapterNotConfigured, CallIdConflict, CostGateClosed, ModelCall
 from spe_runtime.v2.native_worker import ActivityJournal, ActivityWorker
 from spe_runtime.v2.native_workflow import StepInput
 from spe_runtime.v2.provider_ledger import Budget, ProviderLedger
-from spe_runtime.v2.provider_routing import ModelRouting, RoutedAdapter, usage_for
+from spe_runtime.v2.provider_routing import ModelRouting, RoutedAdapter, prompt_for, usage_for
+
+
+@pytest.mark.parametrize("pin", [EVIDENCE_RUBRIC, OPPORTUNITY_RUBRIC])
+def test_reviewer_receives_the_exact_pinned_rules(pin):
+    ref = pin.model_dump(mode="json")
+    request = {"rubric_ref": ref}
+    wire = json.loads(prompt_for(request).split("\n", 1)[1])
+    assert digest(wire["rubric_criteria"]) == ref["sha256"]
+    assert request == {"rubric_ref": ref}
+    changed = {**ref, "sha256": digest("another version of these rules")}
+    unknown = json.loads(prompt_for({"rubric_ref": changed}).split("\n", 1)[1])
+    assert "rubric_criteria" not in unknown
 
 ROUTES = {
     "providers": {

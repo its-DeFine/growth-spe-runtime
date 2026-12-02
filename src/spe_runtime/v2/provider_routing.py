@@ -16,6 +16,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from .contracts import ID, Closed, Pin
 from .evaluation import CostCeiling, CostUsage, TokenUsage, UsageRecord
 from .model_port import ROLE_TABLE, AdapterNotConfigured, ModelCall, ModelReply, Slot
+from .review_rubrics import EVIDENCE_CRITERIA, EVIDENCE_RUBRIC, OPPORTUNITY_CRITERIA, OPPORTUNITY_RUBRIC
 
 EnvRef = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 Positive = Annotated[int, Field(gt=0)]
@@ -120,8 +121,16 @@ class ModelRouting(Closed):
 
 
 def prompt_for(request: Mapping) -> str:
+    payload = dict(request)
+    # Render the text bound by the saved reference. Existing ledger calls keep their identity.
+    rubric = payload.get("rubric_ref")
+    if rubric is not None:
+        if rubric == EVIDENCE_RUBRIC.model_dump(mode="json"):
+            payload["rubric_criteria"] = EVIDENCE_CRITERIA
+        elif rubric == OPPORTUNITY_RUBRIC.model_dump(mode="json"):
+            payload["rubric_criteria"] = OPPORTUNITY_CRITERIA
     return "Analyze this SPE task. Return a single JSON object only.\n" + json.dumps(
-        dict(request), sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str,
+        payload, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str,
     )
 
 

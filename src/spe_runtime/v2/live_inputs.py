@@ -32,6 +32,7 @@ from .operator_intake import Charter, Fact, is_truth, truth_is_current
 from .opportunity_levers import LEVERS, DatedRule, DatedRules
 from .opportunity_triage import EditionInputs, IdeaInputs
 from .plan_writer import CompletedOpportunity, bind_reviewed_w2_recommendations
+from .review_rubrics import EVIDENCE_RUBRIC as RUBRIC
 from .qualified_worker import (
     KnowledgeAdmission,
     OpportunityAdmission,
@@ -55,7 +56,6 @@ def pin(name, body):
 
 RIGHTS = pin("public-research", "Private SPE research on the seven listed public endpoints.")
 POLICY = pin("local-review", "Each stage requires a separate signed human decision.")
-RUBRIC = pin("evidence-review", "Check source support, missing evidence, provenance and contradictions.")
 RELEASE = pin("local-live-v1", "spe.workload / temporal-next-v1 / local-live-v1")
 
 
