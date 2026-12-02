@@ -49,6 +49,12 @@ Open **Workflows**, select the edition clock execution, and open **Event History
 
 Set `budget.edition_tokens` in the private runtime configuration to share a token limit across intake, Knowledge, Opportunity and Plan. Set `stage_tokens` to the same value when any one stage may use the remaining pool. The monthly limit also applies. A held estimate covers an unmeasured call until its usage is reconciled.
 
+An operator can enroll an edition in a rule for completed subscription replies after the owner approves it. A reply can exceed its output limit if its input stays within its limit and its measured total fits the original token reservation. SPE keeps the original refusal and counts the full usage once. The ordinary review still checks each idea. To enroll the owner-selected edition from the prepared Compose environment, run the following command with its cycle ID in `cycle`.
+
+```sh
+docker compose exec -T cadence python -m spe_runtime.v2.edition_budget accept-measured-output --config /var/lib/spe/active.json --cycle "$cycle"
+```
+
 The Knowledge desks and Opportunity scouts can work independently. Synthesis waits for their results. Each owner review waits for a signed decision before the next stage can use the selected output. If a scout times out before returning a result, the history records the interruption and how many replies arrived.
 
 ## Install managed startup

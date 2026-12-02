@@ -36,7 +36,7 @@ from .provider_concurrency import (
     ready_reservations,
     wait_for_provider,
 )
-from .provider_routing import Positive, RoutedAdapter, prompt_for
+from .provider_routing import Positive, ProviderRoute, RoutedAdapter, prompt_for, usage_for
 from .skeleton import DESK_TIMEOUT, DESKS
 
 REPLACEMENT_PREFIX = "authorized-replacement:"
@@ -168,7 +168,7 @@ class ProviderLedger:
                 if prior[0] != bound:
                     raise CallIdConflict(f"call_id_conflict: {call_id}")
                 if prior[1] is not None:
-                    return checked(MeteredReply.model_validate_json(prior[1]), prior[2])
+                    return self.checked_reply(db, scope, MeteredReply.model_validate_json(prior[1]), prior[2])
                 physical = db.execute("SELECT lease FROM provider_reservations WHERE scope=? AND id=?",
                                       (scope, call_id)).fetchone()
                 if physical:
@@ -198,7 +198,7 @@ class ProviderLedger:
                         raise CallIdConflict("The replacement fingerprint differs.")
                     if previous[1] is None:
                         raise CostGateClosed(["replacement_outcome_unknown"], "before the call")
-                    return checked(MeteredReply.model_validate_json(previous[1]), previous[2])
+                    return self.checked_reply(db, scope, MeteredReply.model_validate_json(previous[1]), previous[2])
                 if terms[0] != month:
                     raise CostGateClosed(["replacement_month_expired"], "before the call")
 
@@ -262,11 +262,17 @@ class ProviderLedger:
                 (usage.model_dump_json(), reply.model_dump_json(), refusal, scope, call_id),
             )
             edition_progress.provider(scope, reservation.lastrowid, role, request, active=False)
-            return checked(reply, refusal)
+            return self.checked_reply(db, scope, reply, refusal)
+
+    def checked_reply(self, db, scope, reply, refusal):
+        if (refusal == "provider_usage_above_bound" and scope in self.edition_scopes
+                and accepted_measured_output(db, scope, reply.call.call_id, requesting_scope=scope)):
+            return reply
+        return checked(reply, refusal)
 
     def usage_rows(self, db, scope, month, call_id):
         scopes = self.edition_scopes or (scope, scope, scope)
-        return db.execute("""
+        rows = db.execute("""
                 SELECT c.scope,c.month,c.unit,c.usage,c.refusal,
                        CASE WHEN (c.scope=? AND a.replacement_id=?) OR r.reply IS NOT NULL
                             THEN a.reserved_tokens END,c.id
@@ -276,6 +282,12 @@ class ProviderLedger:
                   LEFT JOIN provider_calls r ON r.scope=a.scope AND r.id=a.replacement_id
                  WHERE c.scope IN (?,?,?) OR c.month=? OR c.usage IS NULL OR c.refusal IS NOT NULL
             """, (scope, call_id, *scopes, month)).fetchall()
+
+        # A reconciled past debit remains fully measured in every subsequent budget.
+        # Only the original edition owns the exception for its own reply.
+        return [(owner, when, unit, usage, None if refusal == "provider_usage_above_bound"
+                 and accepted_measured_output(db, owner, ident, requesting_scope=owner) else refusal, held, ident)
+                for owner, when, unit, usage, refusal, held, ident in rows]
 
     def admit(self, scope, month, unit, estimate, token_bound, rows):
         if any((usage is None and held is None) or refusal for _, _, _, usage, refusal, held, _ in rows):
@@ -313,6 +325,60 @@ class ProviderLedger:
         if (stage_used + projected > stage_cap or monthly_used + projected > monthly_cap
                 or (edition_cap is not None and edition_used + projected > edition_cap)):
             raise CostGateClosed(["projected_usage_above_ceiling"], "before the call")
+
+
+def accepted_measured_output(db, scope, call_id, *, requesting_scope):
+    """Recognize an enrolled edition's exact stored physical debit. Never authorize another send."""
+    if requesting_scope != scope or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edition_output_rules'"
+    ).fetchone():
+        return False
+    row = db.execute("""
+        SELECT c.fingerprint,c.month,c.usage,c.reply,e.terms,p.tokens
+          FROM provider_calls c JOIN edition_output_rules e ON e.scope=c.scope
+          LEFT JOIN provider_reservations p ON (p.scope,p.id)=(c.scope,c.id)
+         WHERE c.scope=? AND c.id=? AND c.unit='tokens' AND c.refusal='provider_usage_above_bound'
+           AND c.reply IS NOT NULL AND c.usage IS NOT NULL
+    """, (scope, call_id)).fetchone()
+    if row is None:
+        return False
+    fingerprint, month, raw_usage, raw_reply, terms, physical = row
+    try:
+        terms = json.loads(terms)
+        role_route = ProviderRoute.model_validate_json(json.dumps(terms["route"]))
+        reply = MeteredReply.model_validate_json(raw_reply)
+        observed = UsageRecord.model_validate_json(raw_usage)
+        call, tokens = reply.call, observed.tokens
+        if (call.call_id != call_id or call.slot != "primary" or call.role not in terms["roles"]
+                or call.model != role_route.model or role_route.transport not in {"codex", "claude"}
+                or role_route.price_pin is not None or role_route.input_per_million is not None
+                or tokens.state != "measured" or reply.usage != observed
+                or observed != usage_for(call, role_route, (tokens.input_tokens, tokens.output_tokens))
+                or digest({"call": call.model_dump(mode="json"), "route": role_route.model_dump(mode="json")}) != fingerprint):
+            return False
+        # The original call fingerprint binds the full route used for admission, including both ceilings.
+        limit = role_route.max_tokens
+        if (physical is not None and physical != limit) or not (
+            tokens.input_tokens <= role_route.max_input_tokens and tokens.output_tokens > role_route.max_output_tokens
+            and tokens.input_tokens + tokens.output_tokens <= limit
+        ):
+            return False
+        if not call_id.startswith(REPLACEMENT_PREFIX):
+            return True
+        original = db.execute("""
+            SELECT a.original_id,a.fingerprint FROM research_replacements a JOIN provider_calls c
+              ON (c.scope,c.id,c.fingerprint,c.month)=(a.scope,a.original_id,a.fingerprint,a.month)
+             WHERE a.scope=? AND a.replacement_id=? AND a.month=? AND a.reserved_tokens=?
+               AND c.unit='tokens' AND c.usage IS NULL AND c.reply IS NULL AND c.refusal IS NULL
+        """, (scope, call_id, month, limit)).fetchone()
+        if not original:
+            return False
+        ident, original_fingerprint = original
+        return (call_id == REPLACEMENT_PREFIX + digest([scope, ident, original_fingerprint, month])
+                and original_fingerprint == digest({"call": call.model_copy(update={"call_id": ident}).model_dump(mode="json"),
+                                                    "route": role_route.model_dump(mode="json")}))
+    except (ValueError, TypeError, KeyError):
+        return False
 
 
 def checked(reply, refusal):

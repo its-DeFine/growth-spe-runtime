@@ -13,6 +13,7 @@ from .live_cycle import runner_lease
 from .live_inputs import knowledge_context
 from .qualified_worker import (
     edition_policy,
+    effective_configuration,
     edition_workflows,
     load_admission,
     model_configuration,
@@ -118,6 +119,55 @@ def transition(previous_path, config_path, cycle):
     return {"cycle": cycle, "enrolled_stages": enrolled}
 
 
+def accept_measured_output(config_path, cycle):
+    """Record one edition's subscription rule against its current qualified admissions and routing."""
+    config = read_config(config_path)
+    state = config_path.resolve().parent / config.state_dir
+    shared = config.models.providers.get(config.models.shared_provider)
+    if shared is None or shared.transport not in {"codex", "claude"} or shared.price_pin is not None:
+        raise ValueError("This rule requires one unpriced shared subscription route.")
+    terms = canonical({"route": shared.model_dump(mode="json"), "roles": sorted(config.models.roles)})
+    policy = edition_policy(config)
+    with runner_lease(state), (state / "provider-ledger.lock").open("ab") as lock, \
+            existing_database(state / "activity-journal.db", "ro") as journal, \
+            existing_database(state / "provider-ledger.db", "rw") as ledger, ledger:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current, workflows = edition(config, state, cycle)
+        journal.execute("BEGIN")
+        ledger.execute("BEGIN IMMEDIATE")
+        if (not table(journal, "qualified_edition_budgets") or journal.execute(
+            "SELECT policy FROM qualified_edition_budgets WHERE edition=?", (workflows["knowledge"],)
+        ).fetchone() != (policy,)):
+            raise ValueError("The edition must already have this qualified model, authority and budget policy.")
+        stages = current.get("stages", {})
+        if "knowledge" not in stages or set(stages.values()) != set(config.admissions) or set(stages) - workflows.keys():
+            raise ValueError("Supply the current active configuration containing the exact admitted stages.")
+        for kind, scope in workflows.items():
+            pin = stages.get(kind)
+            saved = effective_configuration(journal, scope)
+            if pin is None and saved is None:
+                continue
+            if not pin or saved != (digest([pin, model_configuration(config)]),):
+                raise ValueError("A current qualified stage has different inputs or options.")
+            manifest = load_admission(state, pin)
+            if (manifest.kind != kind or manifest.cycle_id != cycle
+                    or workflow_identity(config.server.namespace, kind, manifest.context) != scope):
+                raise ValueError("The admitted stage does not belong to this edition.")
+
+        ledger.execute("""CREATE TABLE IF NOT EXISTS edition_output_rules(
+            scope TEXT PRIMARY KEY, cycle TEXT NOT NULL, policy TEXT NOT NULL, terms TEXT NOT NULL,
+            admission_at_enrollment TEXT, enrolled_at TEXT NOT NULL)""")
+        at = datetime.now(UTC).isoformat()
+        for kind, scope in workflows.items():
+            ledger.execute("INSERT OR IGNORE INTO edition_output_rules VALUES(?,?,?,?,?,?)",
+                           (scope, cycle, policy, terms, stages.get(kind), at))
+            row = ledger.execute("SELECT cycle,policy,terms,admission_at_enrollment FROM edition_output_rules "
+                                 "WHERE scope=?", (scope,)).fetchone()
+            if row[:3] != (cycle, policy, terms) or (row[3] is not None and row[3] != stages.get(kind)):
+                raise ValueError("An incompatible measured-output decision already exists for this scope.")
+    return {"cycle": cycle, "qualified_stages": len(stages), "enrolled_scopes": len(workflows), "provider_calls": 0}
+
+
 def token_status(config_path, cycle, *, now=None):
     config = read_config(config_path)
     state = config_path.resolve().parent / config.state_dir
@@ -172,7 +222,7 @@ def token_status(config_path, cycle, *, now=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("status", "transition"):
+    for operation in ("status", "transition", "accept-measured-output"):
         sub = commands.add_parser(operation)
         sub.add_argument("--config", type=Path, required=True)
         sub.add_argument("--cycle", required=True)
@@ -181,6 +231,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.operation == "transition":
         result = transition(args.previous_config, args.config, args.cycle)
+    elif args.operation == "accept-measured-output":
+        result = accept_measured_output(args.config, args.cycle)
     else:
         result = token_status(args.config, args.cycle)
     print(json.dumps(result, sort_keys=True))

@@ -193,7 +193,15 @@ class EditionDriver:
                         and {agent["desk"] for agent in agents} == edition_progress.DESKS):
                     await publish("knowledge/parallel", "Four Knowledge desks are running at the same time.")
             for index, replacement in enumerate((status["calls"] or {}).get("research_replacements", ())):
-                if replacement["status"] == "completed":
+                if replacement["status"] == "accepted_measured_output":
+                    role = (replacement["agent_role"] or "model").replace("_", " ")
+                    message = (f"This edition accepted the {role} replacement reply. "
+                               f"The first check refused it for exceeding the output limit. "
+                               f"It used {replacement['measured_tokens']:,} measured tokens within its reservation. "
+                               f"The earlier call still holds {replacement['original_tokens_held']:,} tokens "
+                               "because its usage is unknown.")
+                    await publish(f"{scope}/replacement/{index}/accepted-output", message)
+                elif replacement["status"] == "completed":
                     message = "The authorized replacement call returned a reply."
                     if (measured := replacement["measured_tokens"]) is not None:
                         message += f" It used {measured} measured tokens."

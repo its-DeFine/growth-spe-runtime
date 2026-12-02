@@ -13,8 +13,8 @@ from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleInt
 from temporalio.testing import WorkflowEnvironment
 from test_goals_budget import configure_first_cycle, first_cycle_inputs
 from test_live_cycle import snapshot
-from test_providers import lost_discovery  # noqa: F401 - interrupted provider ledger fixture
-from test_qualified_worker import authority  # noqa: F401
+from test_providers import lost_discovery, measured_output_edition  # noqa: F401 - interrupted provider ledger fixture
+from test_qualified_worker import authority, private_knowledge_config  # noqa: F401
 
 from spe_runtime.public_sources import ENDPOINTS
 from spe_runtime.v2 import guest_cadence as clock
@@ -486,6 +486,85 @@ def test_progress_preserves_original_hold_and_separate_replacement_status(lost_d
         after, replacement = status()
         assert (after["received"], after["uncertain"], replacement["status"]) == (6, 1, "completed")
         assert replacement["measured_tokens"] == sum(adapter.counts)
+
+
+@pytest.mark.skipif(not shutil.which("temporal"), reason="requires the installed Temporal CLI")
+def test_native_signal_explains_accepted_measured_replacement(measured_output_edition):  # noqa: F811
+    import socket
+    from contextlib import closing
+
+    from temporalio import activity
+    from temporalio.worker import Worker
+
+    from spe_runtime.v2 import edition_progress
+    from spe_runtime.v2.edition_budget import accept_measured_output
+
+    saved = measured_output_edition
+    driver = clock.EditionDriver(saved.config_path)
+
+    def physical_calls():
+        with closing(saved.ledger.connect()) as db:
+            return db.execute("SELECT id,usage,refusal FROM provider_calls WHERE scope=? ORDER BY rowid",
+                              (saved.scope,)).fetchall()
+
+    recorded = physical_calls()
+    before = edition_progress.counts(driver.state, saved.scope, None)
+    refused, = before["research_replacements"]
+    assert refused["status"] == "refused"
+    physical, = [row for row in recorded if row[0] == saved.replacement_id]
+    tokens = json.loads(physical[1])["tokens"]
+    measured = tokens["input_tokens"] + tokens["output_tokens"]
+    assert physical[2] == "provider_usage_above_bound" and refused["measured_tokens"] == measured
+    held = refused["original_tokens_held"]
+
+    @activity.defn(name=clock.ADVANCE)
+    async def read_stored_progress(slot: str, window: str) -> dict:
+        # Exercise the native cadence publisher on the unchanged, physical provider rows.
+        receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
+        with receiver, sender:
+            receiver.setblocking(False)
+            sender.send(json.dumps({"stage": "knowledge", "operation": "stage_workflow", "scope": saved.scope}).encode())
+            child = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+            await child.wait()
+            return await driver.monitor(child, receiver, saved.cycle, slot)
+
+    async def run():
+        async with await WorkflowEnvironment.start_local(dev_server_existing_path=shutil.which("temporal"),
+                                                         ip="127.0.0.1") as env:
+            queue = "accepted-replacement-fixture"
+            async with Worker(env.client, task_queue=queue, workflows=[clock.EditionClock], activities=[read_stored_progress]):
+                anchor = datetime.now(UTC) - timedelta(seconds=1)
+
+                async def tick(workflow_id):
+                    schedule = await env.client.create_schedule(workflow_id + "-schedule", Schedule(
+                        action=ScheduleActionStartWorkflow(clock.EditionClock.run, anchor.isoformat(), id=workflow_id,
+                                                           task_queue=queue),
+                        spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(days=3))])))
+                    await schedule.trigger()
+                    async with asyncio.timeout(10):
+                        while not (actions := (await schedule.describe()).info.recent_actions):
+                            await asyncio.sleep(.05)
+                        action = actions[-1].action
+                        handle = env.client.get_workflow_handle(action.workflow_id, run_id=action.first_execution_run_id)
+                        outcome = await handle.result()
+                    return outcome["progress"]["calls"], await timeline(env.client, handle)
+
+                prior, prior_messages = await tick("before-enrollment")
+                assert prior == before and prior_messages == []
+                accept_measured_output(saved.config_path, saved.cycle)
+                after, messages = await tick("after-enrollment")
+                assert messages == [
+                    "This edition accepted the desk analyst replacement reply. "
+                    "The first check refused it for exceeding the output limit. "
+                    f"It used {measured:,} measured tokens within its reservation. "
+                    f"The earlier call still holds {held:,} tokens because its usage is unknown."]
+                replacement, = after["research_replacements"]
+                assert replacement == {**refused, "status": "accepted_measured_output",
+                                       "agent_role": "desk_analyst", "recorded_refusal": physical[2]}
+                assert after["received"] == before["received"] and after["uncertain"] == before["uncertain"]
+                assert physical_calls() == recorded
+
+    asyncio.run(run())
 
 
 def test_monitor_counts_interleaved_desk_processes_and_lost_reply(tmp_path, monkeypatch):

@@ -212,7 +212,7 @@ def counts(state, scope, active_row, *, include_agents=False):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_replacements'").fetchone():
                 return summary
             approvals = db.execute("""
-                SELECT a.reserved_tokens, p.rowid,
+                SELECT a.reserved_tokens, p.rowid, p.id, p.refusal, json_extract(p.reply, '$.call.role'),
                        CASE WHEN p.id IS NULL THEN 'authorized' WHEN p.refusal IS NOT NULL THEN 'refused'
                             WHEN p.reply IS NOT NULL AND p.usage IS NOT NULL THEN 'completed'
                             ELSE 'uncertain' END,
@@ -225,11 +225,19 @@ def counts(state, scope, active_row, *, include_agents=False):
                  WHERE a.scope=? AND original.reply IS NULL AND original.usage IS NULL
               ORDER BY a.rowid""", (scope,)).fetchall()
             if approvals:
-                summary["research_replacements"] = [
-                    {"original_tokens_held": held, "original_measured_tokens": None,
-                     "status": "in_flight" if status == "uncertain" and rowid in active else status,
-                     "measured_tokens": measured} for held, rowid, status, measured in approvals
-                ]
+                replacements = []
+                for held, rowid, call_id, refusal, role, status, measured in approvals:
+                    row = {"original_tokens_held": held, "original_measured_tokens": None,
+                           "status": "in_flight" if status == "uncertain" and rowid in active else status,
+                           "measured_tokens": measured}
+                    if status == "refused" and refusal == "provider_usage_above_bound":
+                        from .provider_ledger import accepted_measured_output
+
+                        if accepted_measured_output(db, scope, call_id, requesting_scope=scope):
+                            row.update(status="accepted_measured_output", recorded_refusal=refusal,
+                                       agent_role=role if role in AGENTS else None)
+                    replacements.append(row)
+                summary["research_replacements"] = replacements
             return summary
     except sqlite3.Error:
         return None

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from temporalio.testing import ActivityEnvironment
+from test_qualified_worker import authority, private_knowledge_config  # noqa: F401 - shared pytest fixtures
 
 from spe_runtime.contracts import digest
 from spe_runtime.v2.execution import Workload
@@ -837,3 +838,147 @@ def test_concurrent_stage_attempts_share_one_edition_headroom(tmp_path):
     same = ProviderLedger(path, adapter, narrower).for_edition(scopes)
     with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
         call(same, adapter.sent[0], "stage-full")
+
+
+@pytest.fixture
+def measured_output_edition(private_knowledge_config, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from spe_runtime.v2.live_cycle import admit
+    from spe_runtime.v2.live_inputs import knowledge_context
+    from spe_runtime.v2.qualified_worker import Runtime
+
+    settings, base = private_knowledge_config
+    current = {"cycle": "fictional-metered-run", "started": datetime.now(UTC).isoformat()}
+    cycle = current["cycle"]
+    context = knowledge_context(cycle, datetime.fromisoformat(current["started"]))
+    base_runtime = Runtime(settings)
+    manifest = base_runtime.admissions[base].model_copy(update={"cycle_id": cycle, "context": context})
+    config_data = json.loads(settings.read_bytes())
+    pin = admit(settings.parent, config_data, current, manifest)
+    adapter = RecordedMeterAdapter(counts=(105, 20))
+    routes = {**adapter.routing.model_dump(mode="json"), "shared_provider": "codex"}
+    adapter.routing = ModelRouting.model_validate_json(json.dumps(routes))
+    config_data.update(admissions=[pin], models=routes, budget={"stage_tokens": 1700, "edition_tokens": 1700,
+                                                               "monthly_tokens": 4100})
+    settings.write_text(json.dumps(config_data))
+    runtime = Runtime(settings, adapter=adapter)
+    asyncio.run(runtime.start(SimpleNamespace(start_workflow=AsyncMock()), pin))
+    port = runtime.budget_port(manifest)
+    original = digest(cycle) + ":choose_discovery_searches"
+    request = {"task": "choose_discovery_searches"}
+    def repeat():
+        return port.call("desk_analyst", request, call_id=original)
+    with monkeypatch.context() as patch:
+        def lost(*_):
+            raise AdapterNotConfigured("lost fixture reply")
+        patch.setattr(adapter, "invoke_route", lost)
+        with pytest.raises(AdapterNotConfigured):
+            repeat()
+    with closing(port.ledger.connect()) as db:
+        fingerprint, month = db.execute("SELECT fingerprint,month FROM provider_calls").fetchone()
+    replacement = port.ledger.authorize_research_replacement(port.scope, original, fingerprint, month, 272)
+    with pytest.raises(CostGateClosed, match="provider_usage_above_bound"):
+        repeat()
+    return SimpleNamespace(ledger=port.ledger, scope=port.scope, original_id=original, replacement_id=replacement,
+                           config_path=settings, cycle=cycle, state=runtime.state, repeat=repeat, adapter=adapter)
+
+
+def test_edition_output_rule_recovers_saved_reply_and_charges_it_once(measured_output_edition):
+    from spe_runtime.v2.edition_budget import accept_measured_output, token_status
+    from spe_runtime.v2.provider_ledger import accepted_measured_output
+
+    f = measured_output_edition
+    sibling = f.ledger.edition_scopes[1]
+    with pytest.raises(CostGateClosed, match="provider_usage_above_bound"):
+        f.repeat()
+    with pytest.raises(CostGateClosed, match="previous_usage_unresolved_or_above_bound"):
+        call(f.ledger, sibling, "sibling")
+    with closing(f.ledger.connect()) as db:
+        original = db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall()
+    for _ in range(2):
+        assert accept_measured_output(f.config_path, f.cycle)["provider_calls"] == 0
+        assert f.repeat().call.call_id == f.replacement_id
+    assert f.adapter.sent == [f.replacement_id]
+    with closing(f.ledger.connect()) as db:
+        assert db.execute("SELECT * FROM provider_calls ORDER BY rowid").fetchall() == original
+        assert not accepted_measured_output(db, f.scope, f.replacement_id, requesting_scope=sibling)
+        assert not accepted_measured_output(db, f.scope, f.original_id, requesting_scope=f.scope)
+    # A different physical call in the enrolled edition follows the same rule.
+    assert call(f.ledger, sibling, "sibling").usage.tokens.output_tokens == 20
+    usage = token_status(f.config_path, f.cycle)
+    assert usage["edition"]["measured"] == 250
+    assert usage["edition"]["held"] == 272
+    assert usage["edition"]["remaining"] == 1178
+
+    # A future edition can spend normally. Its own excess does not inherit the earlier permission.
+    other = ProviderLedger(f.ledger.path, f.adapter, f.ledger.budget).for_edition(("other", "other-op", "other-plan"))
+    f.adapter.counts = (90, 10)
+    call(other, "other", "ordinary")
+    f.adapter.counts = (105, 20)
+    with pytest.raises(CostGateClosed, match="provider_usage_above_bound"):
+        call(other, "other", "outside")
+    with pytest.raises(CostGateClosed, match="previous_usage_unresolved_or_above_bound"):
+        call(f.ledger, sibling, "blocked-on-unrelated-refusal")
+    assert f.adapter.sent == [f.replacement_id, "sibling", "ordinary", "outside"]
+
+
+@pytest.mark.parametrize("counts", [(257, 1), (255, 18), None])
+def test_edition_output_rule_preserves_input_total_and_measurement_guards(measured_output_edition, counts):
+    from spe_runtime.v2.edition_budget import accept_measured_output
+    from spe_runtime.v2.provider_ledger import accepted_measured_output
+
+    f = measured_output_edition
+    accept_measured_output(f.config_path, f.cycle)
+    f.adapter.counts = counts
+    for _ in range(2):
+        with pytest.raises(CostGateClosed, match="provider_usage"):
+            call(f.ledger, f.scope, "invalid-usage")
+    with closing(f.ledger.connect()) as db:
+        assert not accepted_measured_output(db, f.scope, "invalid-usage", requesting_scope=f.scope)
+    assert f.adapter.sent == [f.replacement_id, "invalid-usage"]
+
+
+def test_edition_output_rule_requires_original_route_usage_and_policy(measured_output_edition):
+    from spe_runtime.v2.edition_budget import accept_measured_output
+    from spe_runtime.v2.provider_ledger import accepted_measured_output
+
+    f = measured_output_edition
+    config_data = json.loads(f.config_path.read_bytes())
+    changed = f.config_path.with_name("changed.json")
+    changed.write_text(json.dumps({**config_data, "models": {**config_data["models"], "shared_provider": "openai"}}))
+    with pytest.raises(ValueError, match="shared subscription"):
+        accept_measured_output(changed, f.cycle)
+    changed.write_text(json.dumps({**config_data, "budget": {**config_data["budget"], "stage_tokens": 1900}}))
+    with pytest.raises(ValueError, match="qualified model"):
+        accept_measured_output(changed, f.cycle)
+    with pytest.raises(ValueError, match="current edition"):
+        accept_measured_output(f.config_path, "different-cycle")
+    accept_measured_output(f.config_path, f.cycle)
+    with closing(f.ledger.connect()) as db:
+        for wrong in ("unit='currency:USD'", "fingerprint='different'", "usage=NULL",
+                      "usage=json_set(usage,'$.tokens.output_tokens',33)", "reply=NULL"):
+            db.execute("BEGIN")
+            db.execute(f"UPDATE provider_calls SET {wrong} WHERE scope=? AND id=?", (f.scope, f.replacement_id))
+            assert not accepted_measured_output(db, f.scope, f.replacement_id, requesting_scope=f.scope)
+            db.rollback()
+        db.execute("BEGIN")
+        db.execute("UPDATE research_replacements SET reserved_tokens=300 WHERE scope=?", (f.scope,))
+        assert not accepted_measured_output(db, f.scope, f.replacement_id, requesting_scope=f.scope)
+        db.rollback()
+
+
+def test_accepted_debit_and_original_hold_still_close_edition_at_cap(measured_output_edition):
+    from spe_runtime.v2.edition_budget import accept_measured_output, token_status
+
+    f = measured_output_edition
+    accept_measured_output(f.config_path, f.cycle)
+    f.adapter.counts = (250, 16)
+    for i in range(4):
+        call(f.ledger, f.ledger.edition_scopes[1], f"bounded-{i}")
+    with pytest.raises(CostGateClosed, match="projected_usage_above_ceiling"):
+        call(f.ledger, f.ledger.edition_scopes[2], "over-shared-pool")
+    status = token_status(f.config_path, f.cycle)
+    assert status["edition"]["remaining"] == 239
+    assert status["month"]["remaining"] == 2639
+    assert f.adapter.sent == [f.replacement_id, "bounded-0", "bounded-1", "bounded-2", "bounded-3"]
