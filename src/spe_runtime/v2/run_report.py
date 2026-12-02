@@ -130,6 +130,9 @@ def stage_snapshot(stage, state, content: EditionContent, *, temporal=None, phoe
         "parent": None,
         "has_edition": edition is not None,
     }
+    if stage == "knowledge":
+        result["gaps"].extend(gap for batch in state.get("intake", ()) if batch.coverage.status == "unavailable"
+                              for gap in batch.coverage.missing)
     if edition:
         result["desk_suggestions"] = sum(len(desk.proposals) for desk in state.get("desk_results", ()))
         result["parent"] = edition.parent.sha256 if edition.parent else None

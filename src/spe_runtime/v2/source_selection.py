@@ -133,6 +133,7 @@ def _decisions(output, batch):
 def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=DEFAULT_PURPOSE, working_context=(),
                    private_context=None):
     """Use the caller's scoped, metered desk port and already-approved research inputs."""
+    snapshots = list(snapshots.values() if isinstance(snapshots, Mapping) else snapshots)
     candidates = source_candidates(snapshots)
     input_bytes, output_tokens = 60_000, 4096
     if isinstance(port, StagePort):
@@ -155,4 +156,7 @@ def select_sources(port, cycle, snapshots, *, coaching=(), context=(), purpose=D
         call_id = f"{digest(cycle)}:source_selection:{batch[0]['index']}"
         reply = port.call("desk_analyst", request, call_id=call_id, slot="primary")
         rows.extend(_decisions(reply.output, batch))
-    return {"cycle": cycle, "purpose": purpose, "rows": rows}
+    unavailable = [{"source": s["source"], "http_status": s["http_status"]}
+                   for s in snapshots if s.get("coverage") == "unavailable"]
+    return {"cycle": cycle, "purpose": purpose, "rows": rows,
+            **({"unavailable_sources": unavailable} if unavailable else {})}

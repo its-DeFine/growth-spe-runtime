@@ -370,6 +370,10 @@ def review_page(book, data=None, error="", notice=""):
         parts.append(f'<p role="alert">{escape(error)}</p>')
     if notice:
         parts.append(f'<p role="status">{escape(notice)}</p>')
+    if stage == "knowledge":
+        for batch in getattr(book.admission, "batches", ()):
+            if batch.coverage.status == "unavailable":
+                parts.extend(f'<p role="status">{escape(gap)}</p>' for gap in batch.coverage.missing)
     buttons = {}
     if book.research is not None:
         parts.append(f'<input type="hidden" name="research-digest" value="{book.research.digest}">')

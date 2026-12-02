@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,7 +22,11 @@ from spe_runtime.source_catalog import (
     source_ids,
 )
 from spe_runtime.v2.live_cycle import run_cycle
-from spe_runtime.v2.live_inputs import source_rights
+from spe_runtime.v2.live_inputs import knowledge, source_rights
+from spe_runtime.v2.claim_preview import Preview, controls
+from spe_runtime.v2.review_form import review_page
+from spe_runtime.v2.run_report import stage_snapshot
+from spe_runtime.v2.source_selection import select_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,15 +36,25 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     window = json.loads((ROOT / "tests_temporal/fixtures/public-source-windows.json").read_bytes())
     source_at = {url: name for name, url in ENDPOINTS.items()}
     calls = Counter()
-    unavailable = set()
+    unavailable = {}
 
     def reply(request):
         source = source_at[str(request.url)]
         calls[source] += 1
         if source in unavailable:
-            return httpx.Response(503)
+            if unavailable[source] == "timeout":
+                raise httpx.ReadTimeout("fixture timeout", request=request)
+            return httpx.Response(unavailable[source], text="Private refusal body")
         spec = SOURCES[source]
         parser = spec.get("parser", spec["kind"])
+        if parser == "arxiv_datacite":
+            paper = {"id": "10.48550/arxiv.1234.56789", "attributes": {
+                "url": "https://arxiv.org/abs/1234.56789", "titles": [{"title": "Fictional paper"}],
+                "dates": [{"date": "2026-11-01T12:00:00Z", "dateType": "Submitted"}], "descriptions": []}}
+            return httpx.Response(200, json={"data": [paper]})
+        if parser == "dated_blog_cards":
+            return httpx.Response(200, text='<a href="/blog/fixture"><time datetime="2026-11-01T12:00:00Z">'
+                                            '</time><h3>Fictional article</h3></a>')
         if parser == "github_releases":
             return httpx.Response(200, json=window["releases"])
         if parser == "hn_stories":
@@ -92,7 +109,7 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     # A separate, explicitly opted-in cycle requests the wider sources.
     wide_state = tmp_path / "wide"
     config.write_text(json.dumps({**settings, "state_dir": "wide", "source_catalog": ECOSYSTEM_CATALOG}))
-    unavailable.add("arxiv")
+    unavailable["arxiv"] = 503
     with pytest.raises(ValueError, match="arxiv"):
         asyncio.run(run_cycle(config, collect_only=True))
     wide = json.loads((wide_state / "current.json").read_bytes())
@@ -116,6 +133,72 @@ def test_collect_only_pins_the_feed_set_and_retries_only_the_missing_feed(tmp_pa
     assert "$0.25" in saved["venice"]["records"][0]["text"]
     assert saved["venice"]["records"][0]["policy_revision"] != original[0]["records"][0]["policy_revision"]
     assert saved_snapshots(state, current["cycle"]) == original
+
+    # The real host received a 403 for an editorial feed and timed out on DataCite.
+    gpu = tmp_path / "gpu"
+    config.write_text(json.dumps({**settings, "state_dir": "gpu", "source_catalog": GPU_MARKET_CATALOG}))
+    unavailable.update({"hpcwire-gpu": "timeout", "arxiv-video-serving": "timeout"})
+    with pytest.raises(ValueError, match="arxiv-video-serving"):
+        asyncio.run(run_cycle(config, collect_only=True))
+    cycle = json.loads((gpu / "current.json").read_bytes())["cycle"]
+
+    def checkpoints():
+        with closing(sqlite3.connect(gpu / "public-sources.db")) as db:
+            rows = dict(db.execute("SELECT source,body FROM public_snapshots WHERE operation=?", (cycle,)))
+            return rows, dict(db.execute("SELECT source,sequence FROM public_heads"))
+
+    successful, original_heads = checkpoints()
+    assert len(successful) == len(original_heads) == 29
+    unavailable["hpcwire-gpu"] = 403
+    calls.clear()
+    with pytest.raises(ValueError, match="arxiv-video-serving") as partial:
+        asyncio.run(run_cycle(config, collect_only=True))
+    assert "hpcwire-gpu" not in str(partial.value)
+    assert calls == {"arxiv-video-serving": 1, "hpcwire-gpu": 1}
+    first, heads = checkpoints()
+    assert all(first[k] == v for k, v in successful.items()) and heads == original_heads
+    assert len(first) == 30 and len(heads) == 29 and "hpcwire-gpu" not in heads
+    calls.clear()
+    unavailable.pop("arxiv-video-serving")
+    asyncio.run(run_cycle(config, collect_only=True))
+    assert calls == {"arxiv-video-serving": 1}
+    later, later_heads = checkpoints()
+    assert all(later[k] == v for k, v in first.items())
+    assert later_heads == {**heads, "arxiv-video-serving": 1}
+    daily = saved_snapshots(gpu, cycle, GPU_MARKET_CATALOG)
+    denied, = [s for s in daily if s["coverage"] == "unavailable"]
+    assert denied["source"] == "hpcwire-gpu" and denied["http_status"] == 403
+    assert denied["records"] == denied["provenance"] == [] and "response_sha256" not in denied
+    assert "Private refusal body" not in json.dumps(denied)
+
+    def choose(role, request, **kwargs):
+        return SimpleNamespace(output={"rows": [[r["index"], "context", "world_technology", "Background."]
+                                                for r in request["candidates_as_data"]]})
+
+    selected = select_sources(SimpleNamespace(call=choose), cycle, daily)
+    assert selected["unavailable_sources"] == [{"source": "hpcwire-gpu", "http_status": 403}]
+    assert all(row["source"] != "hpcwire-gpu" for row in selected["rows"])
+    admission = knowledge(gpu, cycle, daily, (), selection=selected, source_catalog=GPU_MARKET_CATALOG)
+    gap, = [b for b in admission.batches if b.coverage.status == "unavailable"]
+    assert gap.source_id == "hpcwire-gpu" and gap.records == [] and gap.cursor_after is None
+    assert [error.class_ for error in gap.errors] == ["HTTP 403"]
+    assert not any(f.fact_id.startswith("observation:hpcwire-gpu:") for f in admission.source_facts)
+    assert stage_snapshot("knowledge", {"intake": admission.batches}, None)["gaps"] == gap.coverage.missing
+    preview = Preview.load(config)
+    token, draft, proposals, summary = preview.current()
+    preview_html = controls(preview, token, draft.choices, proposals, summary)
+    page = SimpleNamespace(draft_fields={}, admission=admission, subject=admission.prior_edition, research=None,
+                           draft_notice="", state={}, pending={"run": cycle}, items={}, artifact_click=False,
+                           config=config)
+    for html in (preview_html, review_page(page)):
+        assert "hpcwire-gpu" in html and "HTTP 403" in html and "Private refusal body" not in html
+
+    # In a new cycle an unavailable required source still blocks, even for the same status.
+    unavailable.update({"docs": 403, "hpcwire-gpu": 503})
+    config.write_text(json.dumps({**settings, "state_dir": "required", "source_catalog": GPU_MARKET_CATALOG}))
+    with pytest.raises(ValueError) as required:
+        asyncio.run(run_cycle(config, collect_only=True))
+    assert "docs (403)" in str(required.value) and "hpcwire-gpu (503)" in str(required.value)
 
 
 def test_daily_catalog_collects_targeted_article_sources_without_changing_the_old_catalog():

@@ -13,6 +13,7 @@ LEGACY_SOURCES = ("forum", "docs", "releases", "chain", "forum-demand", "forum-y
 ECOSYSTEM_SOURCES = (*LEGACY_SOURCES, "node", "livepeer-blog", "venice", "bittensor", "akash", "ionet",
                      "render", "aethir", "nosana", "lambda", "runpod", "coreweave", "together", "fal",
                      "replicate", "hn-inference", "hn-video", "arxiv")
+GPU_MARKET_EDITORIAL_SOURCES = frozenset({"akash-news", "coreweave-news", "silicondata-market", "hpcwire-gpu", "amd-news"})
 GPU_MARKET_SOURCES = (
     *(name for name in ECOSYSTEM_SOURCES if name != "arxiv"),
     "arxiv-serving", "arxiv-video-serving", "akash-news", "coreweave-news",

@@ -149,6 +149,10 @@ def parse(source, raw):
     raise ValueError("unknown source")
 
 
+def unavailable_feed_message(snapshot):
+    return f"{snapshot['source']} unavailable (HTTP {snapshot['http_status']}). No records collected."
+
+
 def saved_snapshots(state, cycle, source_catalog=DEFAULT_CATALOG):
     """Read one complete recorded intake in catalog order without fetching missing feeds."""
     feeds = source_ids(source_catalog)
@@ -171,9 +175,10 @@ class PublicCollector:
     Local monotonic sequence denotes observations, never upstream historical completeness.
     """
 
-    def __init__(self, store, policies, client=None):
+    def __init__(self, store, policies, client=None, *, optional_sources=()):
         self.store, self.policies = store, policies
         self.client = client
+        self.optional_sources = optional_sources
         store.db.executescript("""
         CREATE TABLE IF NOT EXISTS public_snapshots(operation TEXT, source TEXT, fingerprint TEXT, body TEXT,
           PRIMARY KEY(operation,source));
@@ -193,15 +198,28 @@ class PublicCollector:
             if row[0] != fingerprint:
                 raise ValueError("snapshot operation policy changed")
             return json.loads(row[1])
-        if self.client is None:
-            with httpx.Client(
-                timeout=20,
-                follow_redirects=False,
-                trust_env=False,
-                headers={"User-Agent": "SPE-private-research/0.2"},
-            ) as client:
-                return self._fetch(client, operation, source, now, fingerprint)
-        return self._fetch(self.client, operation, source, now, fingerprint)
+        try:
+            if self.client is None:
+                with httpx.Client(
+                    timeout=20,
+                    follow_redirects=False,
+                    trust_env=False,
+                    headers={"User-Agent": "SPE-private-research/0.2"},
+                ) as client:
+                    return self._fetch(client, operation, source, now, fingerprint)
+            return self._fetch(self.client, operation, source, now, fingerprint)
+        except httpx.HTTPStatusError as exc:
+            if source not in self.optional_sources or exc.response.status_code != 403:
+                raise
+            # Preserve the observed denial for this cycle without advancing the source watermark.
+            snapshot = {"source": source, "endpoint": CATALOG_ENDPOINTS[source], "retrieved_at": now,
+                        "coverage": "unavailable", "http_status": 403, "records": [], "provenance": []}
+            with self.store.db:
+                self.store.db.execute(
+                    "INSERT INTO public_snapshots VALUES(?,?,?,?)",
+                    (operation, source, fingerprint, canonical(snapshot)),
+                )
+            return snapshot
 
     def _fetch(self, client, operation, source, now, fingerprint):
         if source == "chain":

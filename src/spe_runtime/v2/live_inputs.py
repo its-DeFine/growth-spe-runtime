@@ -8,14 +8,15 @@ from pathlib import Path
 import httpx
 
 from ..contracts import SourcePolicy, canonical, digest, instant
-from ..public_sources import PublicCollector
-from ..source_catalog import DEFAULT_CATALOG, ENDPOINTS, source_ids
+from ..public_sources import PublicCollector, unavailable_feed_message
+from ..source_catalog import DEFAULT_CATALOG, ENDPOINTS, GPU_MARKET_CATALOG, GPU_MARKET_EDITORIAL_SOURCES, source_ids
 from ..store import Store
 from .contracts import (
     Batch,
     Bundle,
     Context,
     Coverage,
+    IntakeError,
     IntakeRecord,
     Mandate,
     Outcomes,
@@ -81,16 +82,17 @@ def collect(state: Path, cycle: str, started: datetime, source_catalog=DEFAULT_C
             )
             for name in feeds
         }
-        collector = PublicCollector(store, policies)
+        optional = GPU_MARKET_EDITORIAL_SOURCES if source_catalog == GPU_MARKET_CATALOG else ()
+        collector = PublicCollector(store, policies, optional_sources=optional)
         snapshots, failures = [], []
         for source in feeds:
             try:
                 snapshot = collector.collect(cycle, source, datetime.now(UTC).isoformat())
                 snapshots.append(snapshot)
-                print(
-                    f"{source}: {len(snapshot['records'])} records, {snapshot['response_bytes']} bytes",
-                    flush=True,
-                )
+                if snapshot.get("coverage") == "unavailable":
+                    print(unavailable_feed_message(snapshot), flush=True)
+                else:
+                    print(f"{source}: {len(snapshot['records'])} records, {snapshot['response_bytes']} bytes", flush=True)
             except (httpx.HTTPError, KeyError, ValueError, OSError) as exc:
                 status = (
                     exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -122,6 +124,7 @@ def observation(state, snapshot, rights=RIGHTS):
             url=row["url"], published_at=when, updated_at=None, fetched_at=when, learned_at=when,
             content=ref, deleted=row.get("deleted", False),
         ))
+    unavailable = snapshot.get("coverage") == "unavailable"
     batch = Batch(
         schema="spe.intake.v1",
         pin=pin("snapshot", snapshot),
@@ -135,12 +138,13 @@ def observation(state, snapshot, rights=RIGHTS):
         cursor_before=None,
         cursor_after=None,
         records=records,
-        coverage=Coverage(
+        coverage=Coverage(status="unavailable", scope=source, missing=[unavailable_feed_message(snapshot)])
+        if unavailable else Coverage(
             status="partial",
             scope=f"All {len(records)} saved records in bounded public snapshot",
             missing=["Older records and deletion history"],
         ),
-        errors=[],
+        errors=[IntakeError(class_=f"HTTP {snapshot['http_status']}", retry_after=None)] if unavailable else [],
         commit_id=None,
     )
     # Keep proposals as background. A proposal alone cannot establish observed demand.

@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from pydantic import Field, ValidationError, field_validator
 
 from ..contracts import digest
-from ..public_sources import saved_snapshots
+from ..public_sources import saved_snapshots, unavailable_feed_message
 from ..source_catalog import DEFAULT_CATALOG
 from .contracts import Closed, Hash, NonNegInt, is_none
 from .factbook_form import FormHandler, FormServer, page
@@ -458,6 +458,7 @@ def counts_line(book, proposals, summary):
     counts = [f"{sum(book.counts.values())} records collected"]
     if summary.coverage:
         counts.append(summary.coverage)
+    counts.extend(unavailable_feed_message(s) for s in book.sources.values() if s.get("coverage") == "unavailable")
     counts.extend([f"{len(book.items)} source claims", f"{len(proposals)} agent proposals for review"])
     return " · ".join(counts)
 
